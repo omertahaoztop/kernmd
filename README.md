@@ -1,5 +1,7 @@
 # kernmd
 
+**English** · [Türkçe](README.tr.md)
+
 A single-binary Markdown knowledge engine written in pure Go (`CGO_ENABLED=0`). It treats plain Markdown + Git folders as the sole source of truth, indexes into an external SQLite FTS5 + optional vector store, and serves an embedded React Web UI, REST API, and MCP server (`stdio` and streamable HTTP `/mcp`).
 
 `Go 1.27+` · `CGO_ENABLED=0` · `Zero Vault Lock-in` · `MIT License`
@@ -92,25 +94,33 @@ Builds the Vite frontend into `internal/web/dist` and outputs a static binary at
 
 ### Docker
 
-Multi-stage non-root image exposing `7474` with `/vault` and `/state` volumes:
+Multi-stage non-root image (UID/GID `10001`) exposing `7474` with `/vault` and `/state` volumes:
 
 ```bash
-export KERNMD_VAULT_DIR=/path/to/vault
-export KERNMD_READ_TOKEN="your-read-token"
-export KERNMD_WRITE_TOKEN="your-write-token"
+mkdir -p /srv/vault
+sudo chown -R 10001:10001 /srv/vault
+export KERNMD_VAULT_DIR=/srv/vault
+export KERNMD_READ_TOKEN="$(openssl rand -hex 24)"
+export KERNMD_WRITE_TOKEN="$(openssl rand -hex 24)"
 docker compose up -d
 ```
 
 ### systemd
 
 ```bash
+sudo useradd --system --home /var/lib/kernmd --shell /usr/sbin/nologin kernmd
+sudo mkdir -p /srv/vault /var/lib/kernmd /etc/kernmd
+sudo chown -R kernmd:kernmd /srv/vault /var/lib/kernmd
 sudo install -m 0755 bin/kernmd /usr/local/bin/kernmd
+sudo install -m 0644 deploy/systemd/config.yaml.example /etc/kernmd/config.yaml
+sudo install -m 0640 -o root -g kernmd deploy/systemd/kernmd.env.example /etc/kernmd/kernmd.env
+# Edit /etc/kernmd/kernmd.env to set KERNMD_READ_TOKEN and KERNMD_WRITE_TOKEN
 sudo install -m 0644 deploy/systemd/kernmd.service /etc/systemd/system/kernmd.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now kernmd
 ```
 
-Runs as unprivileged user `kernmd` with `ProtectSystem=strict`, `NoNewPrivileges=true`, and `ReadWritePaths=/var/lib/kernmd /srv/vault` (tokens in `/etc/kernmd/kernmd.env`).
+Runs as unprivileged user `kernmd` with `ProtectSystem=strict`, `NoNewPrivileges=true`, and `ReadWritePaths=/var/lib/kernmd /srv/vault`.
 
 ## Agent Clients & Lifecycle Hooks
 

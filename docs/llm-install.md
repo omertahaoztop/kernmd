@@ -1,5 +1,7 @@
 # Interactive LLM Setup Guide for kernmd
 
+**English** · [Türkçe](llm-install.tr.md)
+
 Follow this guide when a user asks you to install, configure, or connect `kernmd` to their Markdown vault or Obsidian folder.
 
 ## Rule 0: Detect Environment, Then Ask First
@@ -76,10 +78,14 @@ install -m 0755 bin/kernmd ~/.local/bin/kernmd
 
 ### Option 1c: Docker Compose
 
+The container runs as non-root UID/GID `10001`, so ensure the mounted vault directory is writable by `10001:10001`:
+
 ```bash
 git clone https://github.com/omertahaoztop/kernmd.git
 cd kernmd
-export KERNMD_VAULT_DIR=/path/to/vault
+mkdir -p /srv/vault
+sudo chown -R 10001:10001 /srv/vault
+export KERNMD_VAULT_DIR=/srv/vault
 export KERNMD_READ_TOKEN="$(openssl rand -hex 24)"
 export KERNMD_WRITE_TOKEN="$(openssl rand -hex 24)"
 docker compose up -d
@@ -148,7 +154,7 @@ export KERNMD_WRITE_TOKEN="your-write-token"
 kernmd serve --listen :7474
 ```
 
-For systemd on Linux, install [`deploy/systemd/kernmd.service`](../deploy/systemd/kernmd.service) and put tokens in `/etc/kernmd/kernmd.env` (`chmod 0600`).
+For systemd on Linux, create the `kernmd` system user and directories, install [`deploy/systemd/kernmd.service`](../deploy/systemd/kernmd.service), copy [`deploy/systemd/config.yaml.example`](../deploy/systemd/config.yaml.example) to `/etc/kernmd/config.yaml`, and copy [`deploy/systemd/kernmd.env.example`](../deploy/systemd/kernmd.env.example) to `/etc/kernmd/kernmd.env` (`chmod 0640`, group `kernmd`).
 
 ---
 

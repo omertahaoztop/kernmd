@@ -1,0 +1,8 @@
+vault_path: /srv/vault
+state_dir: /var/lib/kernmd
+listen_addr: ":7474"
+# Embedding is optional; keep "none" for FTS5-only search.
+embedding:
+  provider: none
+# wiki_schema: false
+# stale_days: 90
