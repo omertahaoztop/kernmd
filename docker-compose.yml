@@ -1,0 +1,30 @@
+services:
+  kernmd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${KERNMD_VERSION:-0.1.0-dev}
+    image: kernmd:latest
+    container_name: kernmd
+    restart: unless-stopped
+    ports:
+      - "7474:7474"
+    environment:
+      KERNMD_VAULT_PATH: /vault
+      KERNMD_STATE_DIR: /state
+      KERNMD_LISTEN_ADDR: ":7474"
+      KERNMD_READ_TOKEN: ${KERNMD_READ_TOKEN:-}
+      KERNMD_WRITE_TOKEN: ${KERNMD_WRITE_TOKEN:-}
+    volumes:
+      - ${KERNMD_VAULT_DIR:-./vault}:/vault
+      - kernmd_state:/state
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:7474/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  kernmd_state:

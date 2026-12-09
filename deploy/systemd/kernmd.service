@@ -1,0 +1,25 @@
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kernmd
+Group=kernmd
+EnvironmentFile=-/etc/kernmd/kernmd.env
+ExecStart=/usr/local/bin/kernmd serve --config /etc/kernmd/config.yaml
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/kernmd /srv/vault
+
+[Install]
+WantedBy=multi-user.target
