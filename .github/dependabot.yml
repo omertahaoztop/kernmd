@@ -31,6 +31,10 @@ updates:
         update-types:
           - minor
           - patch
+      vite-ecosystem:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
 
   - package-ecosystem: docker
     directory: /
@@ -41,6 +45,9 @@ updates:
     labels:
       - dependencies
       - docker
+    ignore:
+      - dependency-name: "node"
+        versions: ["25.x"]
 
   - package-ecosystem: github-actions
     directory: /
