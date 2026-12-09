@@ -15,7 +15,7 @@ COPY --from=web-builder /src/internal/web/dist ./internal/web/dist
 ARG VERSION=0.1.0-dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/kernmd ./cmd/kernmd
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates git tzdata \
   && addgroup -S -g 10001 kernmd \
   && adduser -S -D -H -u 10001 -G kernmd kernmd \
