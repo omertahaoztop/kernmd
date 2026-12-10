@@ -21,16 +21,14 @@ export default defineConfig({
   build: {
     outDir: '../internal/web/dist',
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          codemirror: [
-            '@codemirror/view',
-            '@codemirror/state',
-            '@codemirror/lang-markdown',
-            '@codemirror/language',
-            '@codemirror/autocomplete',
-            '@codemirror/commands',
+        codeSplitting: {
+          groups: [
+            {
+              name: 'codemirror',
+              test: /node_modules[\\/]@codemirror[\\/]/,
+            },
           ],
         },
       },
