@@ -52,6 +52,7 @@ type HookInput struct {
 	Client    string   `json:"client,omitempty"`
 	SessionID string   `json:"session_id,omitempty"`
 	Cwd       string   `json:"cwd,omitempty"`
+	VaultPath string   `json:"vault_path,omitempty"`
 	ToolName  string   `json:"tool_name,omitempty"`
 	FilePath  string   `json:"file_path,omitempty"`
 	Command   string   `json:"command,omitempty"`
@@ -229,7 +230,7 @@ func RunSessionStart(ctx context.Context, registryPath string, input HookInput, 
 		return SessionStartOutput{}, nil
 	}
 
-	entry, ok, err := LookupVault(registryPath, input.Cwd)
+	entry, ok, err := resolveHookVault(registryPath, input)
 	if err != nil || !ok {
 		return SessionStartOutput{}, err
 	}
@@ -286,13 +287,20 @@ func RunPreToolUse(registryPath string, input HookInput) (string, bool, error) {
 		return "", false, nil
 	}
 
-	entry, ok, err := LookupVault(registryPath, input.Cwd)
-	if err != nil || !ok {
+	entry, ok, err := resolveHookVault(registryPath, input)
+	if err != nil {
 		return "", false, err
 	}
-
-	if !shouldNudgeTool(input, entry.VaultPath) {
-		return "", false, nil
+	if ok {
+		if !shouldNudgeTool(input, entry.VaultPath) {
+			return "", false, nil
+		}
+	} else {
+		// Match explicit vault paths even when the agent runs from another project directory.
+		entry, ok, err = findTargetedVaultForPreTool(registryPath, input)
+		if err != nil || !ok {
+			return "", false, err
+		}
 	}
 
 	nudgeDir := filepath.Join(entry.StateDir, "hooks", "nudges", sanitizeSessionID(input.SessionID))
@@ -317,16 +325,9 @@ func RunPreToolUse(registryPath string, input HookInput) (string, bool, error) {
 	return "", false, nil
 }
 
-// RunPostToolUse checks edited .md files inside a registered vault for YAML
-// frontmatter parse errors and secret patterns without ever echoing secret values.
 func RunPostToolUse(registryPath string, input HookInput) (string, error) {
 	if isSkipEnv() {
 		return "", nil
-	}
-
-	entry, ok, err := LookupVault(registryPath, input.Cwd)
-	if err != nil || !ok {
-		return "", err
 	}
 
 	paths := collectInputPaths(input)
@@ -334,26 +335,72 @@ func RunPostToolUse(registryPath string, input HookInput) (string, error) {
 		return "", nil
 	}
 
-	cfg, err := loadVaultConfig(entry.VaultPath, entry.StateDir)
+	baseEntry, hasBase, err := resolveHookVault(registryPath, input)
 	if err != nil {
 		return "", err
 	}
-	store, err := vault.NewStore(entry.VaultPath, cfg.SensitiveDirs)
-	if err != nil {
-		return "", err
+
+	stores := make(map[string]*vault.Store)
+	getStore := func(entry RegistryEntry) (*vault.Store, error) {
+		if st, ok := stores[entry.VaultPath]; ok {
+			return st, nil
+		}
+		cfg, cfgErr := loadVaultConfig(entry.VaultPath, entry.StateDir)
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+		st, stErr := vault.NewStore(entry.VaultPath, cfg.SensitiveDirs)
+		if stErr != nil {
+			return nil, stErr
+		}
+		stores[entry.VaultPath] = st
+		return st, nil
 	}
 
 	var warnings []string
 	seen := make(map[string]bool)
 	for _, rawPath := range paths {
-		cleanRel, inVault := resolveVaultRelative(entry.VaultPath, input.Cwd, rawPath)
-		if !inVault || cleanRel == "" || seen[cleanRel] {
+		var entry RegistryEntry
+		var cleanRel string
+		var matched bool
+
+		if hasBase {
+			if rel, inVault := resolveVaultRelative(baseEntry.VaultPath, input.Cwd, rawPath); inVault && rel != "" {
+				entry = baseEntry
+				cleanRel = rel
+				matched = true
+			}
+		}
+		if !matched {
+			targetEntry, targetOK, lookupErr := resolveVaultForPath(registryPath, input.Cwd, rawPath, false)
+			if lookupErr != nil {
+				return "", lookupErr
+			}
+			if targetOK {
+				if rel, inVault := resolveVaultRelative(targetEntry.VaultPath, input.Cwd, rawPath); inVault && rel != "" {
+					entry = targetEntry
+					cleanRel = rel
+					matched = true
+				}
+			}
+		}
+		if !matched {
 			continue
 		}
-		seen[cleanRel] = true
+
+		seenKey := entry.VaultPath + "\x00" + cleanRel
+		if seen[seenKey] {
+			continue
+		}
+		seen[seenKey] = true
 
 		if !strings.EqualFold(filepath.Ext(cleanRel), ".md") {
 			continue
+		}
+
+		store, stErr := getStore(entry)
+		if stErr != nil {
+			return "", stErr
 		}
 
 		ignored, ignErr := store.IsIgnored(cleanRel)
@@ -631,18 +678,119 @@ func shouldNudgeTool(input HookInput, vaultRoot string) bool {
 	}
 }
 
+func resolveHookVault(registryPath string, input HookInput) (RegistryEntry, bool, error) {
+	if vp := strings.TrimSpace(input.VaultPath); vp != "" {
+		entry, ok, err := LookupVault(registryPath, vp)
+		if err != nil || ok {
+			return entry, ok, err
+		}
+		canonVault, cErr := canonicalPath(vp)
+		if cErr != nil {
+			return RegistryEntry{}, false, nil
+		}
+		info, statErr := os.Stat(canonVault)
+		if statErr != nil || !info.IsDir() {
+			return RegistryEntry{}, false, nil
+		}
+		stateDir := defaultStateDirForRegistry(registryPath, canonVault)
+		if stateDir == "" {
+			return RegistryEntry{}, false, nil
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "index.sqlite")); err == nil {
+			return RegistryEntry{VaultPath: canonVault, StateDir: stateDir}, true, nil
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, "config.yaml")); err == nil {
+			return RegistryEntry{VaultPath: canonVault, StateDir: stateDir}, true, nil
+		}
+		return RegistryEntry{}, false, nil
+	}
+	return LookupVault(registryPath, input.Cwd)
+}
+
+func defaultStateDirForRegistry(registryPath, canonicalVault string) string {
+	hash12 := sha256HexBytes([]byte(canonicalVault))[:12]
+	if strings.TrimSpace(registryPath) != "" {
+		return filepath.Join(filepath.Dir(registryPath), hash12)
+	}
+	sd, err := config.DefaultStateDir(canonicalVault)
+	if err != nil {
+		return ""
+	}
+	return sd
+}
+
+func expandHomePath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", false
+		}
+		return filepath.Join(home, strings.TrimPrefix(trimmed, "~")), true
+	}
+	return trimmed, true
+}
+
+func resolveVaultForPath(registryPath, cwd, rawPath string, stripGlob bool) (RegistryEntry, bool, error) {
+	trimmed, ok := expandHomePath(rawPath)
+	if !ok {
+		return RegistryEntry{}, false, nil
+	}
+	if stripGlob {
+		if idx := strings.IndexAny(trimmed, "*?["); idx >= 0 {
+			trimmed = filepath.Dir(trimmed[:idx+1])
+		}
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		if strings.TrimSpace(cwd) == "" {
+			return RegistryEntry{}, false, nil
+		}
+		candidate = filepath.Join(cwd, candidate)
+	}
+	return LookupVault(registryPath, candidate)
+}
+
+func findTargetedVaultForPreTool(registryPath string, input HookInput) (RegistryEntry, bool, error) {
+	tool := strings.ToLower(strings.TrimSpace(input.ToolName))
+	switch tool {
+	case "grep", "glob", "grep_search", "find_by_name", "find":
+		paths := collectInputPaths(input)
+		for _, p := range paths {
+			if entry, ok, err := resolveVaultForPath(registryPath, input.Cwd, p, true); err != nil || ok {
+				return entry, ok, err
+			}
+		}
+		return RegistryEntry{}, false, nil
+	case "bash", "run_command", "shell":
+		searchPaths, isSearch := extractBashSearchPaths(input.Command)
+		if !isSearch {
+			return RegistryEntry{}, false, nil
+		}
+		for _, p := range searchPaths {
+			if entry, ok, err := resolveVaultForPath(registryPath, input.Cwd, p, true); err != nil || ok {
+				return entry, ok, err
+			}
+		}
+		return RegistryEntry{}, false, nil
+	default:
+		return RegistryEntry{}, false, nil
+	}
+}
+
 func targetTargetsVault(vaultRoot, cwd, rawTarget string) bool {
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" {
 		return true
 	}
-	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			trimmed = filepath.Join(home, strings.TrimPrefix(trimmed, "~"))
-		} else {
-			return false
-		}
+	expanded, ok := expandHomePath(trimmed)
+	if !ok {
+		return false
 	}
+	trimmed = expanded
 	// Strip trailing glob tokens so patterns like "wiki/*.md" resolve to "wiki".
 	if idx := strings.IndexAny(trimmed, "*?["); idx >= 0 {
 		trimmed = filepath.Dir(trimmed[:idx+1])
@@ -663,10 +811,10 @@ func targetTargetsVault(vaultRoot, cwd, rawTarget string) bool {
 	return isSameOrSubpath(vaultRoot, canon)
 }
 
-func bashCommandTargetsVaultSearch(cmd, vaultRoot, cwd string) bool {
+func extractBashSearchPaths(cmd string) ([]string, bool) {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
-		return false
+		return nil, false
 	}
 
 	fields := strings.Fields(trimmed)
@@ -691,16 +839,23 @@ func bashCommandTargetsVaultSearch(cmd, vaultRoot, cwd string) bool {
 
 	if !hasSearchVerb {
 		if !hasMarkdownRef {
-			return false
+			return nil, false
 		}
 		first := strings.ToLower(filepath.Base(strings.Trim(fields[0], "\"'`")))
 		switch first {
 		case "cat", "head", "tail", "sed", "awk", "ls":
 		default:
-			return false
+			return nil, false
 		}
 	}
+	return absOrParentPaths, true
+}
 
+func bashCommandTargetsVaultSearch(cmd, vaultRoot, cwd string) bool {
+	absOrParentPaths, isSearch := extractBashSearchPaths(cmd)
+	if !isSearch {
+		return false
+	}
 	if len(absOrParentPaths) == 0 {
 		return true
 	}
@@ -726,8 +881,8 @@ func collectInputPaths(input HookInput) []string {
 }
 
 func resolveVaultRelative(vaultRoot, cwd, rawPath string) (string, bool) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" {
+	trimmed, ok := expandHomePath(rawPath)
+	if !ok {
 		return "", false
 	}
 	var candidate string

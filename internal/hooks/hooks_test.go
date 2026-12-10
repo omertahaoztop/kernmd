@@ -561,3 +561,122 @@ func TestPreToolUseNudgeCapAndPostToolUseWarnings(t *testing.T) {
 		t.Fatalf("expected exactly 3 concurrent nudges, got %d", got)
 	}
 }
+
+func TestHooksExplicitVaultAndCrossProjectTargetPaths(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	regPath := DefaultRegistryPath(filepath.Join(tmp, "home"))
+	vaultDir := filepath.Join(tmp, "vault")
+	stateDir := filepath.Join(tmp, "state")
+	projectDir := filepath.Join(tmp, "other-project")
+
+	for _, dir := range []string{filepath.Join(vaultDir, "wiki"), projectDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "wiki", "host.md"), []byte("---\nid: host-1\ntitle: Core Host\n---\nBody.\n"), 0o644); err != nil {
+		t.Fatalf("write host.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "leak.md"), []byte("---\ntitle: Leak\n---\npassword: CROSS_PROJECT_SECRET_999\n"), 0o644); err != nil {
+		t.Fatalf("write vault leak.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "leak.md"), []byte("password: NON_VAULT_SECRET_111\n"), 0o644); err != nil {
+		t.Fatalf("write project leak.md: %v", err)
+	}
+
+	store, err := vault.NewStore(vaultDir, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	db, err := index.Open(stateDir)
+	if err != nil {
+		t.Fatalf("index.Open: %v", err)
+	}
+	if _, err := index.NewSyncer(store, db).Sync(context.Background()); err != nil {
+		_ = db.Close()
+		t.Fatalf("Sync: %v", err)
+	}
+	_ = db.Close()
+
+	if err := RegisterVault(regPath, vaultDir, stateDir); err != nil {
+		t.Fatalf("RegisterVault: %v", err)
+	}
+
+	ctx := context.Background()
+
+	silentSS, err := RunSessionStart(ctx, regPath, HookInput{
+		Client:    "claude",
+		SessionID: "cross-1",
+		Cwd:       projectDir,
+	}, 4000)
+	if err != nil || silentSS.Context != "" {
+		t.Fatalf("expected silent SessionStart outside vault, got %+v err=%v", silentSS, err)
+	}
+	explicitSS, err := RunSessionStart(ctx, regPath, HookInput{
+		Client:    "claude",
+		SessionID: "cross-1",
+		Cwd:       projectDir,
+		VaultPath: vaultDir,
+	}, 4000)
+	if err != nil || !strings.Contains(explicitSS.Context, "wiki/host.md") {
+		t.Fatalf("expected explicit VaultPath SessionStart context, got %+v err=%v", explicitSS, err)
+	}
+
+	if msg, nudged, err := RunPreToolUse(regPath, HookInput{
+		Client: "claude", SessionID: "cross-pre", Cwd: projectDir, ToolName: "Grep",
+	}); err != nil || nudged || msg != "" {
+		t.Fatalf("bare Grep outside vault must stay silent: nudged=%v msg=%q err=%v", nudged, msg, err)
+	}
+	if msg, nudged, err := RunPreToolUse(regPath, HookInput{
+		Client: "claude", SessionID: "cross-pre", Cwd: projectDir, ToolName: "Bash", Command: "rg token src/",
+	}); err != nil || nudged || msg != "" {
+		t.Fatalf("relative rg outside vault must stay silent: nudged=%v msg=%q err=%v", nudged, msg, err)
+	}
+	if msg, nudged, err := RunPreToolUse(regPath, HookInput{
+		Client: "claude", SessionID: "cross-pre", Cwd: projectDir, ToolName: "Grep", FilePath: filepath.Join(vaultDir, "wiki"),
+	}); err != nil || !nudged || !strings.Contains(msg, "km_search") {
+		t.Fatalf("Grep targeting registered vault from outside cwd should nudge: nudged=%v msg=%q err=%v", nudged, msg, err)
+	}
+	if msg, nudged, err := RunPreToolUse(regPath, HookInput{
+		Client: "claude", SessionID: "cross-pre", Cwd: projectDir, ToolName: "Bash", Command: "rg Core " + filepath.Join(vaultDir, "wiki"),
+	}); err != nil || !nudged || !strings.Contains(msg, "km_search") {
+		t.Fatalf("Bash rg targeting registered vault from outside cwd should nudge: nudged=%v msg=%q err=%v", nudged, msg, err)
+	}
+
+	if warn, err := RunPostToolUse(regPath, HookInput{
+		Client: "claude", Cwd: projectDir, FilePath: filepath.Join(projectDir, "leak.md"),
+	}); err != nil || warn != "" {
+		t.Fatalf("non-vault PostToolUse must stay silent, got %q err=%v", warn, err)
+	}
+	vaultWarn, err := RunPostToolUse(regPath, HookInput{
+		Client: "claude", Cwd: projectDir, FilePath: filepath.Join(vaultDir, "leak.md"),
+	})
+	if err != nil || !strings.Contains(strings.ToLower(vaultWarn), "password") {
+		t.Fatalf("expected secret warning for vault file edited from outside cwd, got %q err=%v", vaultWarn, err)
+	}
+	if strings.Contains(vaultWarn, "CROSS_PROJECT_SECRET_999") {
+		t.Fatalf("PostToolUse echoed secret value: %q", vaultWarn)
+	}
+
+	if recs, err := RecordStopReceipt(regPath, HookInput{
+		Client: "claude", SessionID: "cross-stop", Cwd: projectDir,
+	}); err != nil || len(recs) != 0 {
+		t.Fatalf("empty Stop outside vault must stay silent, got %+v err=%v", recs, err)
+	}
+	if recs, err := RecordStopReceipt(regPath, HookInput{
+		Client: "claude", SessionID: "cross-stop", Cwd: projectDir, Paths: []string{filepath.Join(projectDir, "leak.md")},
+	}); err != nil || len(recs) != 0 {
+		t.Fatalf("non-vault Stop paths must stay silent, got %+v err=%v", recs, err)
+	}
+	recs, err := RecordStopReceipt(regPath, HookInput{
+		Client:    "claude",
+		SessionID: "cross-stop",
+		Cwd:       projectDir,
+		Paths:     []string{filepath.Join(projectDir, "leak.md"), filepath.Join(vaultDir, "wiki", "host.md")},
+	})
+	if err != nil || len(recs) != 1 || recs[0].Path != "wiki/host.md" {
+		t.Fatalf("expected 1 receipt for wiki/host.md, got %+v err=%v", recs, err)
+	}
+}

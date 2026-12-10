@@ -39,28 +39,20 @@ func RecordStopReceipt(registryPath string, input HookInput) ([]ReceiptEntry, er
 		return nil, nil
 	}
 
-	entry, ok, err := LookupVault(registryPath, input.Cwd)
-	if err != nil || !ok {
-		return nil, err
-	}
-
-	cfg, err := loadVaultConfig(entry.VaultPath, entry.StateDir)
-	if err != nil {
-		return nil, err
-	}
-	store, err := vault.NewStore(entry.VaultPath, cfg.SensitiveDirs)
+	baseEntry, hasBase, err := resolveHookVault(registryPath, input)
 	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UTC()
 	ts := now.Format(time.RFC3339)
-
 	paths := collectInputPaths(input)
-	var entries []ReceiptEntry
 
 	if len(paths) == 0 {
-		entries = append(entries, ReceiptEntry{
+		if !hasBase {
+			return nil, nil
+		}
+		entries := []ReceiptEntry{{
 			Timestamp:  ts,
 			Client:     input.Client,
 			SessionID:  input.SessionID,
@@ -68,27 +60,92 @@ func RecordStopReceipt(registryPath string, input HookInput) ([]ReceiptEntry, er
 			Trust:      "trusted",
 			Action:     "session_stop",
 			Reason:     "no_paths_reported",
-		})
-	} else {
-		seen := make(map[string]bool)
-		for _, rawPath := range paths {
-			cleanRel, inVault := resolveVaultRelative(entry.VaultPath, input.Cwd, rawPath)
-			if !inVault || cleanRel == "" || seen[cleanRel] {
-				continue
-			}
-			seen[cleanRel] = true
-			entries = append(entries, buildPathReceipt(store, ts, input.Client, input.SessionID, cleanRel))
+		}}
+		if err := appendReceiptLines(baseEntry.StateDir, now, entries); err != nil {
+			return nil, err
 		}
+		return entries, nil
 	}
 
-	if len(entries) == 0 {
+	stores := make(map[string]*vault.Store)
+	getStore := func(entry RegistryEntry) (*vault.Store, error) {
+		if st, ok := stores[entry.VaultPath]; ok {
+			return st, nil
+		}
+		cfg, cfgErr := loadVaultConfig(entry.VaultPath, entry.StateDir)
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+		st, stErr := vault.NewStore(entry.VaultPath, cfg.SensitiveDirs)
+		if stErr != nil {
+			return nil, stErr
+		}
+		stores[entry.VaultPath] = st
+		return st, nil
+	}
+
+	var allEntries []ReceiptEntry
+	byStateDir := make(map[string][]ReceiptEntry)
+	var stateOrder []string
+	seen := make(map[string]bool)
+
+	for _, rawPath := range paths {
+		var entry RegistryEntry
+		var cleanRel string
+		var matched bool
+
+		if hasBase {
+			if rel, inVault := resolveVaultRelative(baseEntry.VaultPath, input.Cwd, rawPath); inVault && rel != "" {
+				entry = baseEntry
+				cleanRel = rel
+				matched = true
+			}
+		}
+		if !matched {
+			targetEntry, targetOK, lookupErr := resolveVaultForPath(registryPath, input.Cwd, rawPath, false)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if targetOK {
+				if rel, inVault := resolveVaultRelative(targetEntry.VaultPath, input.Cwd, rawPath); inVault && rel != "" {
+					entry = targetEntry
+					cleanRel = rel
+					matched = true
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		seenKey := entry.VaultPath + "\x00" + cleanRel
+		if seen[seenKey] {
+			continue
+		}
+		seen[seenKey] = true
+
+		store, stErr := getStore(entry)
+		if stErr != nil {
+			return nil, stErr
+		}
+		rec := buildPathReceipt(store, ts, input.Client, input.SessionID, cleanRel)
+		allEntries = append(allEntries, rec)
+		if _, exists := byStateDir[entry.StateDir]; !exists {
+			stateOrder = append(stateOrder, entry.StateDir)
+		}
+		byStateDir[entry.StateDir] = append(byStateDir[entry.StateDir], rec)
+	}
+
+	if len(allEntries) == 0 {
 		return nil, nil
 	}
 
-	if err := appendReceiptLines(entry.StateDir, now, entries); err != nil {
-		return nil, err
+	for _, sd := range stateOrder {
+		if err := appendReceiptLines(sd, now, byStateDir[sd]); err != nil {
+			return nil, err
+		}
 	}
-	return entries, nil
+	return allEntries, nil
 }
 
 // ListReceipts returns up to limit receipts from <state-dir>/receipts/*.jsonl,

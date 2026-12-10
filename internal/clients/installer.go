@@ -24,6 +24,7 @@ const (
 	codexBeginMarker = "# BEGIN kernmd managed"
 	codexEndMarker   = "# END kernmd managed"
 	managedByKey     = "_managedBy"
+	managedEnvKey    = "KERNMD_MANAGED_BY"
 	managedByValue   = "kernmd"
 )
 
@@ -53,6 +54,7 @@ type PlanResult struct {
 	Applied bool         `json:"applied"`
 	Actions []FileAction `json:"actions"`
 	Backups []string     `json:"backups,omitempty"`
+	Notes   []string     `json:"notes,omitempty"`
 }
 
 type registryEntry struct {
@@ -110,13 +112,14 @@ func runPlan(opts InstallOptions, mode string) (PlanResult, error) {
 		registryPath = filepath.Clean(registryPath)
 	}
 
-	var canonicalVault, canonicalState string
+	var canonicalVault, canonicalState, mcpStateDir string
 	if strings.TrimSpace(opts.VaultPath) != "" {
 		canonicalVault, err = canonicalPath(opts.VaultPath)
 		if err != nil {
 			return PlanResult{}, fmt.Errorf("resolve vault path: %w", err)
 		}
-		stateDir := strings.TrimSpace(opts.StateDir)
+		explicitStateDir := strings.TrimSpace(opts.StateDir)
+		stateDir := explicitStateDir
 		if stateDir == "" && mode != "uninstall" {
 			stateDir = defaultStateDirForHome(homeDir, canonicalVault)
 		}
@@ -128,6 +131,9 @@ func runPlan(opts InstallOptions, mode string) (PlanResult, error) {
 			if err := ensureOutsideVault(canonicalVault, canonicalState); err != nil {
 				return PlanResult{}, err
 			}
+			if explicitStateDir != "" {
+				mcpStateDir = canonicalState
+			}
 		}
 	}
 
@@ -137,7 +143,7 @@ func runPlan(opts InstallOptions, mode string) (PlanResult, error) {
 	if mode == "uninstall" {
 		ops, symlinkHit, err = buildUninstallPlan(spec, homeDir, registryPath, canonicalVault, opts.Force)
 	} else {
-		ops, symlinkHit, err = buildInstallPlan(spec, homeDir, binaryPath, registryPath, canonicalVault, canonicalState, opts.Force)
+		ops, symlinkHit, err = buildInstallPlan(spec, homeDir, binaryPath, registryPath, canonicalVault, canonicalState, mcpStateDir, mode == "status", opts.Force)
 	}
 	if err != nil {
 		return PlanResult{}, err
@@ -146,6 +152,7 @@ func runPlan(opts InstallOptions, mode string) (PlanResult, error) {
 	res := PlanResult{
 		Client:  spec.Name,
 		Actions: make([]FileAction, len(ops)),
+		Notes:   slices.Clone(spec.WorkflowNotes),
 	}
 	hasConflict := false
 	conflictTarget := ""
@@ -226,17 +233,17 @@ func runPlan(opts InstallOptions, mode string) (PlanResult, error) {
 	return res, nil
 }
 
-func buildInstallPlan(spec AdapterSpec, homeDir, binaryPath, registryPath, vaultPath, stateDir string, force bool) ([]plannedOp, error, error) {
+func buildInstallPlan(spec AdapterSpec, homeDir, binaryPath, registryPath, vaultPath, stateDir, mcpStateDir string, statusMode, force bool) ([]plannedOp, error, error) {
 	skills, err := EmbeddedSkills()
 	if err != nil {
 		return nil, nil, err
 	}
 
-	ops := make([]plannedOp, 0, 2+len(skills))
+	ops := make([]plannedOp, 0, 3+len(skills))
 	var symlinkHit error
 
 	cfgPath := filepath.Join(homeDir, spec.ConfigRelPath)
-	cfgOp, cfgSym, err := planConfigInstall(spec, cfgPath, homeDir, binaryPath, vaultPath, stateDir, registryPath, force)
+	cfgOp, cfgSym, err := planConfigInstall(spec, cfgPath, homeDir, binaryPath, vaultPath, mcpStateDir, registryPath, statusMode, force)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -244,6 +251,18 @@ func buildInstallPlan(spec AdapterSpec, homeDir, binaryPath, registryPath, vault
 		symlinkHit = cfgSym
 	}
 	ops = append(ops, cfgOp)
+
+	if spec.HooksSupported && spec.HooksRelPath != "" && spec.HooksRelPath != spec.ConfigRelPath {
+		hooksPath := filepath.Join(homeDir, spec.HooksRelPath)
+		hooksOp, hooksSym, err := planHooksInstall(spec, hooksPath, homeDir, binaryPath, registryPath, statusMode && vaultPath == "", force)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hooksSym != nil && symlinkHit == nil {
+			symlinkHit = hooksSym
+		}
+		ops = append(ops, hooksOp)
+	}
 
 	for _, sk := range skills {
 		skPath := filepath.Join(homeDir, spec.SkillsRelDir, filepath.FromSlash(sk.RelPath))
@@ -277,7 +296,7 @@ func buildUninstallPlan(spec AdapterSpec, homeDir, registryPath, vaultPath strin
 		return nil, nil, err
 	}
 
-	ops := make([]plannedOp, 0, 2+len(skills))
+	ops := make([]plannedOp, 0, 3+len(skills))
 	var symlinkHit error
 
 	cfgPath := filepath.Join(homeDir, spec.ConfigRelPath)
@@ -289,6 +308,18 @@ func buildUninstallPlan(spec AdapterSpec, homeDir, registryPath, vaultPath strin
 		symlinkHit = cfgSym
 	}
 	ops = append(ops, cfgOp)
+
+	if spec.HooksSupported && spec.HooksRelPath != "" && spec.HooksRelPath != spec.ConfigRelPath {
+		hooksPath := filepath.Join(homeDir, spec.HooksRelPath)
+		hooksOp, hooksSym, err := planHooksUninstall(spec, hooksPath, homeDir, force)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hooksSym != nil && symlinkHit == nil {
+			symlinkHit = hooksSym
+		}
+		ops = append(ops, hooksOp)
+	}
 
 	for _, sk := range skills {
 		skPath := filepath.Join(homeDir, spec.SkillsRelDir, filepath.FromSlash(sk.RelPath))
@@ -318,7 +349,7 @@ func buildUninstallPlan(spec AdapterSpec, homeDir, registryPath, vaultPath strin
 	return ops, symlinkHit, nil
 }
 
-func planConfigInstall(spec AdapterSpec, cfgPath, homeDir, binaryPath, vaultPath, stateDir, registryPath string, force bool) (plannedOp, error, error) {
+func planConfigInstall(spec AdapterSpec, cfgPath, homeDir, binaryPath, vaultPath, stateDir, registryPath string, statusMode, force bool) (plannedOp, error, error) {
 	if symErr := checkTargetSafety(homeDir, cfgPath, true); symErr != nil {
 		return conflictOp(cfgPath, symErr.Error()), symErr, nil
 	}
@@ -331,15 +362,109 @@ func planConfigInstall(spec AdapterSpec, cfgPath, homeDir, binaryPath, vaultPath
 	var desired []byte
 	var conflictReason string
 	if spec.ConfigFormat == "toml" {
-		desired, conflictReason = renderCodexTOMLInstall(existing, exists, spec.Name, binaryPath, vaultPath, stateDir, registryPath, force)
+		desired, conflictReason = renderCodexTOMLInstall(existing, exists, binaryPath, vaultPath, stateDir, force)
 	} else {
-		desired, conflictReason = renderJSONInstall(existing, exists, spec, binaryPath, vaultPath, stateDir, registryPath, force)
+		desired, conflictReason = renderJSONInstall(existing, exists, spec, homeDir, binaryPath, vaultPath, stateDir, registryPath, force)
 	}
 	if conflictReason != "" {
 		return conflictOp(cfgPath, conflictReason), nil, nil
 	}
 
+	// Status checks without --vault verify managed presence rather than exact vault args.
+	if statusMode && vaultPath == "" && exists {
+		if isManagedConfigPresent(existing, spec) {
+			return plannedOp{
+				action: FileAction{
+					Path:     cfgPath,
+					Op:       "noop",
+					Checksum: sha256Hex(existing),
+					Changed:  false,
+				},
+			}, nil, nil
+		}
+	}
+
 	return diffWriteOp(cfgPath, existing, exists, desired, true), nil, nil
+}
+
+func planHooksInstall(spec AdapterSpec, hooksPath, homeDir, binaryPath, registryPath string, statusWithoutVault, force bool) (plannedOp, error, error) {
+	if symErr := checkTargetSafety(homeDir, hooksPath, true); symErr != nil {
+		return conflictOp(hooksPath, symErr.Error()), symErr, nil
+	}
+
+	existing, exists, err := readExistingFile(hooksPath)
+	if err != nil {
+		return plannedOp{}, nil, err
+	}
+
+	desired, conflictReason := renderAgyHooksInstall(existing, exists, spec, binaryPath, registryPath, force)
+	if conflictReason != "" {
+		return conflictOp(hooksPath, conflictReason), nil, nil
+	}
+
+	if statusWithoutVault && exists && isManagedAgyHooksPresent(existing) {
+		return plannedOp{
+			action: FileAction{
+				Path:     hooksPath,
+				Op:       "noop",
+				Checksum: sha256Hex(existing),
+				Changed:  false,
+			},
+		}, nil, nil
+	}
+
+	return diffWriteOp(hooksPath, existing, exists, desired, true), nil, nil
+}
+
+func planHooksUninstall(spec AdapterSpec, hooksPath, homeDir string, force bool) (plannedOp, error, error) {
+	if symErr := checkTargetSafety(homeDir, hooksPath, true); symErr != nil {
+		return conflictOp(hooksPath, symErr.Error()), symErr, nil
+	}
+
+	existing, exists, err := readExistingFile(hooksPath)
+	if err != nil {
+		return plannedOp{}, nil, err
+	}
+	if !exists {
+		return plannedOp{
+			action: FileAction{Path: hooksPath, Op: "noop", Changed: false},
+		}, nil, nil
+	}
+
+	remaining, removeWhole, conflictReason := renderAgyHooksUninstall(existing, force)
+	if conflictReason != "" {
+		return conflictOp(hooksPath, conflictReason), nil, nil
+	}
+	if removeWhole {
+		return plannedOp{
+			action: FileAction{
+				Path:     hooksPath,
+				Op:       "remove",
+				Checksum: sha256Hex(existing),
+				Changed:  true,
+			},
+		}, nil, nil
+	}
+	if bytes.Equal(existing, remaining) {
+		return plannedOp{
+			action: FileAction{
+				Path:     hooksPath,
+				Op:       "noop",
+				Checksum: sha256Hex(existing),
+				Changed:  false,
+			},
+		}, nil, nil
+	}
+	return plannedOp{
+		action: FileAction{
+			Path:     hooksPath,
+			Op:       "update",
+			Checksum: sha256Hex(remaining),
+			Changed:  true,
+		},
+		content: remaining,
+		backup:  true,
+	}, nil, nil
 }
 
 func planConfigUninstall(spec AdapterSpec, cfgPath, homeDir string, force bool) (plannedOp, error, error) {
@@ -575,7 +700,7 @@ func planRegistryRemove(registryPath, homeDir, vaultPath string, force bool) (pl
 	}, nil, nil
 }
 
-func renderJSONInstall(existing []byte, exists bool, spec AdapterSpec, binaryPath, vaultPath, stateDir, registryPath string, force bool) ([]byte, string) {
+func renderJSONInstall(existing []byte, exists bool, spec AdapterSpec, homeDir, binaryPath, vaultPath, stateDir, registryPath string, force bool) ([]byte, string) {
 	root := map[string]any{}
 	if exists && len(bytes.TrimSpace(existing)) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(existing))
@@ -609,68 +734,175 @@ func renderJSONInstall(existing []byte, exists bool, spec AdapterSpec, binaryPat
 		}
 	}
 
-	mcpServers["kernmd"] = map[string]any{
-		managedByKey: managedByValue,
-		"command":    binaryPath,
-		"args":       buildMCPArgs(vaultPath, stateDir),
+	switch spec.Name {
+	case ClientOMP:
+		// omp enforces additionalProperties: false on mcp.json server objects, so ownership lives in env.
+		mcpServers["kernmd"] = map[string]any{
+			"command": binaryPath,
+			"args":    buildMCPArgs(vaultPath, stateDir),
+			"cwd":     homeDir,
+			"env": map[string]any{
+				managedEnvKey: managedByValue,
+			},
+		}
+	case ClientAgy:
+		mcpServers["kernmd"] = map[string]any{
+			"command": binaryPath,
+			"args":    buildMCPArgs(vaultPath, stateDir),
+			"env": map[string]any{
+				managedEnvKey: managedByValue,
+			},
+		}
+	default:
+		mcpServers["kernmd"] = map[string]any{
+			managedByKey: managedByValue,
+			"command":    binaryPath,
+			"args":       buildMCPArgs(vaultPath, stateDir),
+		}
 	}
 	root["mcpServers"] = mcpServers
 
-	hooksMap := map[string]any{}
-	if rawHooks, ok := root["hooks"]; ok {
-		h, ok := rawHooks.(map[string]any)
-		if !ok {
-			if !force {
-				return nil, "existing hooks field is not a JSON object"
-			}
-		} else {
-			hooksMap = h
-		}
-	}
-
-	desiredHooks := buildHookSpecs(spec, binaryPath, registryPath)
-	for _, hs := range desiredHooks {
-		var preserved []any
-		if rawList, ok := hooksMap[hs.event]; ok {
-			list, ok := rawList.([]any)
+	if spec.HooksSupported && spec.HooksRelPath == spec.ConfigRelPath {
+		hooksMap := map[string]any{}
+		if rawHooks, ok := root["hooks"]; ok {
+			h, ok := rawHooks.(map[string]any)
 			if !ok {
 				if !force {
-					return nil, fmt.Sprintf("existing hooks.%s field is not a JSON array", hs.event)
+					return nil, "existing hooks field is not a JSON object"
 				}
 			} else {
-				for _, item := range list {
-					if isManagedHookEntry(item) {
-						continue
+				hooksMap = h
+			}
+		}
+
+		desiredHooks := buildHookSpecs(spec, binaryPath, registryPath)
+		for _, hs := range desiredHooks {
+			var preserved []any
+			if rawList, ok := hooksMap[hs.event]; ok {
+				list, ok := rawList.([]any)
+				if !ok {
+					if !force {
+						return nil, fmt.Sprintf("existing hooks.%s field is not a JSON array", hs.event)
 					}
-					if looksLikeUnmanagedKernmdHook(item) && !force {
-						return nil, fmt.Sprintf("existing unmanaged kernmd hook under hooks.%s", hs.event)
-					}
-					if !looksLikeUnmanagedKernmdHook(item) {
-						preserved = append(preserved, item)
+				} else {
+					for _, item := range list {
+						if isManagedHookEntry(item) {
+							continue
+						}
+						if looksLikeUnmanagedKernmdHook(item) && !force {
+							return nil, fmt.Sprintf("existing unmanaged kernmd hook under hooks.%s", hs.event)
+						}
+						if !looksLikeUnmanagedKernmdHook(item) {
+							preserved = append(preserved, item)
+						}
 					}
 				}
 			}
-		}
-		preserved = append(preserved, map[string]any{
-			managedByKey: managedByValue,
-			"matcher":    hs.matcher,
-			"hooks": []any{
-				map[string]any{
-					"type":       "command",
-					"command":    hs.command,
-					managedByKey: managedByValue,
+			preserved = append(preserved, map[string]any{
+				managedByKey: managedByValue,
+				"matcher":    hs.matcher,
+				"hooks": []any{
+					map[string]any{
+						"type":       "command",
+						"command":    hs.command,
+						managedByKey: managedByValue,
+					},
 				},
-			},
-		})
-		hooksMap[hs.event] = preserved
+			})
+			hooksMap[hs.event] = preserved
+		}
+		root["hooks"] = hooksMap
 	}
-	root["hooks"] = hooksMap
 
 	out, err := marshalIndentedJSON(root)
 	if err != nil {
 		return nil, err.Error()
 	}
 	return out, ""
+}
+
+func renderAgyHooksInstall(existing []byte, exists bool, spec AdapterSpec, binaryPath, registryPath string, force bool) ([]byte, string) {
+	root := map[string]any{}
+	if exists && len(bytes.TrimSpace(existing)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(existing))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil {
+			if !force {
+				return nil, fmt.Sprintf("invalid JSON hooks config: %v", err)
+			}
+			root = map[string]any{}
+		}
+		if root == nil {
+			root = map[string]any{}
+		}
+	}
+
+	if existingGroup, ok := root["kernmd"]; ok {
+		if !isManagedAgyHookGroup(existingGroup) && !force {
+			return nil, "existing unmanaged kernmd entry in agy hooks.json"
+		}
+	}
+
+	desiredHooks := buildHookSpecs(spec, binaryPath, registryPath)
+	group := make(map[string]any, len(desiredHooks))
+	for _, hs := range desiredHooks {
+		handler := map[string]any{
+			"type":    "command",
+			"command": hs.command,
+		}
+		// agy expects flat handler arrays for SessionStart/Stop and matcher groups for tool events.
+		if hs.matcher == "" {
+			group[hs.event] = []any{handler}
+		} else {
+			group[hs.event] = []any{
+				map[string]any{
+					"matcher": hs.matcher,
+					"hooks":   []any{handler},
+				},
+			}
+		}
+	}
+	root["kernmd"] = group
+
+	out, err := marshalIndentedJSON(root)
+	if err != nil {
+		return nil, err.Error()
+	}
+	return out, ""
+}
+
+func renderAgyHooksUninstall(existing []byte, force bool) ([]byte, bool, string) {
+	root := map[string]any{}
+	if len(bytes.TrimSpace(existing)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(existing))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil {
+			if !force {
+				return nil, false, fmt.Sprintf("invalid JSON hooks config: %v", err)
+			}
+			return nil, false, ""
+		}
+	}
+	if root == nil {
+		return nil, true, ""
+	}
+
+	if existingGroup, ok := root["kernmd"]; ok {
+		if !isManagedAgyHookGroup(existingGroup) && !force {
+			return nil, false, "existing unmanaged kernmd entry in agy hooks.json"
+		}
+		delete(root, "kernmd")
+	}
+
+	if len(root) == 0 {
+		return nil, true, ""
+	}
+
+	out, err := marshalIndentedJSON(root)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	return out, false, ""
 }
 
 func renderJSONUninstall(existing []byte, force bool) ([]byte, bool, string) {
@@ -740,7 +972,7 @@ func renderJSONUninstall(existing []byte, force bool) ([]byte, bool, string) {
 	return out, false, ""
 }
 
-func renderCodexTOMLInstall(existing []byte, exists bool, client ClientName, binaryPath, vaultPath, stateDir, registryPath string, force bool) ([]byte, string) {
+func renderCodexTOMLInstall(existing []byte, exists bool, binaryPath, vaultPath, stateDir string, force bool) ([]byte, string) {
 	before, after, err := splitCodexManagedBlock(string(existing))
 	if err != nil {
 		if !force {
@@ -759,7 +991,7 @@ func renderCodexTOMLInstall(existing []byte, exists bool, client ClientName, bin
 		after = stripCodexKernmdSections(after)
 	}
 
-	block := buildCodexManagedBlock(client, binaryPath, vaultPath, stateDir, registryPath)
+	block := buildCodexManagedBlock(binaryPath, vaultPath, stateDir)
 	merged := joinCodexParts(before, block, after, exists)
 	return []byte(merged), ""
 }
@@ -846,7 +1078,7 @@ func stripCodexKernmdSections(text string) string {
 	return strings.Join(out, "\n")
 }
 
-func buildCodexManagedBlock(client ClientName, binaryPath, vaultPath, stateDir, registryPath string) string {
+func buildCodexManagedBlock(binaryPath, vaultPath, stateDir string) string {
 	args := buildMCPArgs(vaultPath, stateDir)
 	quotedArgs := make([]string, len(args))
 	for i, a := range args {
@@ -857,12 +1089,7 @@ func buildCodexManagedBlock(client ClientName, binaryPath, vaultPath, stateDir, 
 	b.WriteString(codexBeginMarker + "\n")
 	b.WriteString("[mcp_servers.kernmd]\n")
 	b.WriteString("command = " + strconv.Quote(binaryPath) + "\n")
-	b.WriteString("args = [" + strings.Join(quotedArgs, ", ") + "]\n\n")
-	b.WriteString("[hooks.kernmd]\n")
-	b.WriteString("session_start = " + strconv.Quote(hookCommand(binaryPath, "session-start", client, registryPath)) + "\n")
-	b.WriteString("pre_tool_use = " + strconv.Quote(hookCommand(binaryPath, "pre-tool-use", client, registryPath)) + "\n")
-	b.WriteString("post_tool_use = " + strconv.Quote(hookCommand(binaryPath, "post-tool-use", client, registryPath)) + "\n")
-	b.WriteString("stop = " + strconv.Quote(hookCommand(binaryPath, "stop", client, registryPath)) + "\n")
+	b.WriteString("args = [" + strings.Join(quotedArgs, ", ") + "]\n")
 	b.WriteString(codexEndMarker + "\n")
 	return b.String()
 }
@@ -1000,7 +1227,132 @@ func isManagedJSONObject(v any) bool {
 	if !ok {
 		return false
 	}
-	return m[managedByKey] == managedByValue
+	if m[managedByKey] == managedByValue {
+		return true
+	}
+	if envMap, ok := m["env"].(map[string]any); ok {
+		return envMap[managedEnvKey] == managedByValue
+	}
+	return false
+}
+
+func isManagedAgyHookCommand(cmd string) bool {
+	return strings.Contains(cmd, "hook ") &&
+		strings.Contains(cmd, "--client agy") &&
+		strings.Contains(cmd, "--registry ") &&
+		strings.Contains(cmd, "--json")
+}
+
+func isManagedAgyHookGroup(v any) bool {
+	group, ok := v.(map[string]any)
+	if !ok || len(group) == 0 {
+		return false
+	}
+	if group[managedByKey] == managedByValue {
+		return true
+	}
+	foundHandler := false
+	for _, rawList := range group {
+		list, ok := rawList.([]any)
+		if !ok || len(list) == 0 {
+			return false
+		}
+		for _, item := range list {
+			im, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			if nested, hasNested := im["hooks"].([]any); hasNested {
+				if len(nested) == 0 {
+					return false
+				}
+				for _, h := range nested {
+					hm, ok := h.(map[string]any)
+					if !ok {
+						return false
+					}
+					cmd, _ := hm["command"].(string)
+					if !isManagedAgyHookCommand(cmd) {
+						return false
+					}
+					foundHandler = true
+				}
+				continue
+			}
+			cmd, _ := im["command"].(string)
+			if !isManagedAgyHookCommand(cmd) {
+				return false
+			}
+			foundHandler = true
+		}
+	}
+	return foundHandler
+}
+
+func isManagedAgyHooksPresent(existing []byte) bool {
+	var root map[string]any
+	if err := json.Unmarshal(existing, &root); err != nil {
+		return false
+	}
+	group, ok := root["kernmd"].(map[string]any)
+	if !ok || !isManagedAgyHookGroup(group) {
+		return false
+	}
+	for _, ev := range []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"} {
+		if _, ok := group[ev]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isManagedConfigPresent(existing []byte, spec AdapterSpec) bool {
+	if spec.ConfigFormat == "toml" {
+		text := string(existing)
+		if !strings.Contains(text, codexBeginMarker) || !strings.Contains(text, codexEndMarker) {
+			return false
+		}
+		before, after, err := splitCodexManagedBlock(text)
+		if err != nil {
+			return false
+		}
+		if hasUnmanagedCodexKernmd(before + "\n" + after) {
+			return false
+		}
+		return strings.Contains(text, "[mcp_servers.kernmd]")
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(existing, &root); err != nil {
+		return false
+	}
+	mcpServers, ok := root["mcpServers"].(map[string]any)
+	if !ok || !isManagedJSONObject(mcpServers["kernmd"]) {
+		return false
+	}
+	if spec.HooksSupported && spec.HooksRelPath == spec.ConfigRelPath {
+		hooksMap, ok := root["hooks"].(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, ev := range []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"} {
+			list, ok := hooksMap[ev].([]any)
+			if !ok {
+				return false
+			}
+			found := false
+			for _, item := range list {
+				if isManagedHookEntry(item) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isManagedHookEntry(v any) bool {

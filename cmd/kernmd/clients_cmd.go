@@ -203,6 +203,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	var (
 		client       string
 		cwd          string
+		vaultPath    string
 		sessionID    string
 		toolName     string
 		filePath     string
@@ -214,6 +215,7 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	)
 	fs.StringVar(&client, "client", "", "Client name (agy, omp, claude, codex)")
 	fs.StringVar(&cwd, "cwd", "", "Working directory")
+	fs.StringVar(&vaultPath, "vault", "", "Explicit vault directory path")
 	fs.StringVar(&sessionID, "session", "", "Agent session identifier")
 	fs.StringVar(&toolName, "tool", "", "Tool name for pre-tool-use")
 	fs.StringVar(&filePath, "file", "", "File path for post-tool-use or stop")
@@ -240,6 +242,9 @@ func runHook(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	if strings.TrimSpace(cwd) != "" {
 		input.Cwd = strings.TrimSpace(cwd)
+	}
+	if strings.TrimSpace(vaultPath) != "" {
+		input.VaultPath = strings.TrimSpace(vaultPath)
 	}
 	if strings.TrimSpace(sessionID) != "" {
 		input.SessionID = strings.TrimSpace(sessionID)
@@ -496,7 +501,9 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 	var payload struct {
 		Client          string   `json:"client"`
 		SessionID       string   `json:"session_id"`
+		ConversationID  string   `json:"conversationId"`
 		Cwd             string   `json:"cwd"`
+		VaultPath       string   `json:"vault_path"`
 		ToolName        string   `json:"tool_name"`
 		FilePath        string   `json:"file_path"`
 		File            string   `json:"file"`
@@ -516,6 +523,7 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 		ToolInput       struct {
 			FilePath        string   `json:"file_path"`
 			Path            string   `json:"path"`
+			PathCap         string   `json:"Path"`
 			TargetFile      string   `json:"target_file"`
 			TargetFileCamel string   `json:"TargetFile"`
 			SearchPath      string   `json:"search_path"`
@@ -529,6 +537,26 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 			CommandLineCap  string   `json:"CommandLine"`
 			Paths           []string `json:"paths"`
 		} `json:"tool_input"`
+		ToolCall struct {
+			Name string `json:"name"`
+			Args struct {
+				FilePath        string   `json:"file_path"`
+				Path            string   `json:"path"`
+				PathCap         string   `json:"Path"`
+				TargetFile      string   `json:"target_file"`
+				TargetFileCamel string   `json:"TargetFile"`
+				SearchPath      string   `json:"search_path"`
+				SearchPathCamel string   `json:"SearchPath"`
+				Directory       string   `json:"directory"`
+				DirectoryCamel  string   `json:"Directory"`
+				SearchDirectory string   `json:"search_directory"`
+				SearchDirCamel  string   `json:"SearchDirectory"`
+				Command         string   `json:"command"`
+				CommandLine     string   `json:"command_line"`
+				CommandLineCap  string   `json:"CommandLine"`
+				Paths           []string `json:"paths"`
+			} `json:"args"`
+		} `json:"toolCall"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return hooks.HookInput{}, fmt.Errorf("parse hook stdin JSON: %w", err)
@@ -536,9 +564,10 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 
 	out := hooks.HookInput{
 		Client:    payload.Client,
-		SessionID: payload.SessionID,
+		SessionID: firstNonEmpty(payload.SessionID, payload.ConversationID),
 		Cwd:       payload.Cwd,
-		ToolName:  payload.ToolName,
+		VaultPath: payload.VaultPath,
+		ToolName:  firstNonEmpty(payload.ToolName, payload.ToolCall.Name),
 		FilePath: firstNonEmpty(
 			payload.FilePath,
 			payload.File,
@@ -553,6 +582,7 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 			payload.SearchDirCamel,
 			payload.ToolInput.FilePath,
 			payload.ToolInput.Path,
+			payload.ToolInput.PathCap,
 			payload.ToolInput.TargetFile,
 			payload.ToolInput.TargetFileCamel,
 			payload.ToolInput.SearchPath,
@@ -561,6 +591,17 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 			payload.ToolInput.DirectoryCamel,
 			payload.ToolInput.SearchDirectory,
 			payload.ToolInput.SearchDirCamel,
+			payload.ToolCall.Args.FilePath,
+			payload.ToolCall.Args.Path,
+			payload.ToolCall.Args.PathCap,
+			payload.ToolCall.Args.TargetFile,
+			payload.ToolCall.Args.TargetFileCamel,
+			payload.ToolCall.Args.SearchPath,
+			payload.ToolCall.Args.SearchPathCamel,
+			payload.ToolCall.Args.Directory,
+			payload.ToolCall.Args.DirectoryCamel,
+			payload.ToolCall.Args.SearchDirectory,
+			payload.ToolCall.Args.SearchDirCamel,
 		),
 		Command: firstNonEmpty(
 			payload.Command,
@@ -569,11 +610,17 @@ func readHookInput(stdin io.Reader) (hooks.HookInput, error) {
 			payload.ToolInput.Command,
 			payload.ToolInput.CommandLine,
 			payload.ToolInput.CommandLineCap,
+			payload.ToolCall.Args.Command,
+			payload.ToolCall.Args.CommandLine,
+			payload.ToolCall.Args.CommandLineCap,
 		),
 		Paths: payload.Paths,
 	}
 	if len(out.Paths) == 0 && len(payload.ToolInput.Paths) > 0 {
 		out.Paths = payload.ToolInput.Paths
+	}
+	if len(out.Paths) == 0 && len(payload.ToolCall.Args.Paths) > 0 {
+		out.Paths = payload.ToolCall.Args.Paths
 	}
 	return out, nil
 }
@@ -598,6 +645,9 @@ func printPlanResult(w io.Writer, res clients.PlanResult, mode string) {
 	}
 	for _, bak := range res.Backups {
 		_, _ = fmt.Fprintf(w, "  backup: %s\n", bak)
+	}
+	for _, note := range res.Notes {
+		_, _ = fmt.Fprintf(w, "  note: %s\n", note)
 	}
 	if mode != "status" && !res.Applied && res.Status == "preview" {
 		_, _ = fmt.Fprintln(w, "Dry-run only. Re-run with --apply to write changes.")

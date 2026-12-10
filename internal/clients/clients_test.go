@@ -562,12 +562,14 @@ func TestClientConfigGoldenSnapshots(t *testing.T) {
 					"# BEGIN kernmd managed",
 					"[mcp_servers.kernmd]",
 					"command = \"kernmd\"",
-					"hook session-start --client codex",
 					"# END kernmd managed",
 				} {
 					if !strings.Contains(cfgText, want) {
 						t.Fatalf("codex config missing %q:\n%s", want, cfgText)
 					}
+				}
+				if strings.Contains(cfgText, "[hooks.kernmd]") {
+					t.Fatalf("codex config must not write dead [hooks.kernmd] section:\n%s", cfgText)
 				}
 			} else {
 				var doc map[string]any
@@ -576,13 +578,62 @@ func TestClientConfigGoldenSnapshots(t *testing.T) {
 				}
 				mcpServers := doc["mcpServers"].(map[string]any)
 				kernmdEntry := mcpServers["kernmd"].(map[string]any)
-				if kernmdEntry["_managedBy"] != "kernmd" {
-					t.Fatalf("client %s missing _managedBy on mcpServers.kernmd", client)
+				if !isManagedJSONObject(kernmdEntry) {
+					t.Fatalf("client %s mcpServers.kernmd not marked as kernmd-managed: %#v", client, kernmdEntry)
 				}
-				hooks := doc["hooks"].(map[string]any)
-				for _, ev := range []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"} {
-					if _, ok := hooks[ev]; !ok {
-						t.Fatalf("client %s missing hook event %s", client, ev)
+
+				switch client {
+				case ClientOMP:
+					if spec.ConfigRelPath != ".omp/agent/mcp.json" || spec.SkillsRelDir != ".omp/agent/skills" || spec.HooksSupported {
+						t.Fatalf("unexpected omp adapter spec: %+v", spec)
+					}
+					if _, hasHooks := doc["hooks"]; hasHooks {
+						t.Fatalf("omp mcp.json must not contain hooks key: %s", cfgText)
+					}
+					if _, hasManagedKey := kernmdEntry["_managedBy"]; hasManagedKey {
+						t.Fatalf("omp mcp.json must not contain non-schema _managedBy key: %s", cfgText)
+					}
+					if kernmdEntry["cwd"] != homeDir {
+						t.Fatalf("omp mcpServers.kernmd cwd = %v, want %q", kernmdEntry["cwd"], homeDir)
+					}
+					for _, deadPath := range []string{
+						filepath.Join(homeDir, ".omp", "settings.json"),
+						filepath.Join(homeDir, ".omp", "skills"),
+					} {
+						if _, err := os.Stat(deadPath); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("omp install must not create legacy path %s (err=%v)", deadPath, err)
+						}
+					}
+				case ClientAgy:
+					if spec.ConfigRelPath != ".gemini/config/mcp_config.json" || spec.HooksRelPath != ".gemini/config/hooks.json" || spec.SkillsRelDir != ".gemini/config/skills" {
+						t.Fatalf("unexpected agy adapter spec: %+v", spec)
+					}
+					if _, hasHooks := doc["hooks"]; hasHooks {
+						t.Fatalf("agy mcp_config.json must not contain hooks key: %s", cfgText)
+					}
+					hooksBytes, err := os.ReadFile(filepath.Join(homeDir, spec.HooksRelPath))
+					if err != nil {
+						t.Fatalf("read agy hooks.json: %v", err)
+					}
+					var hooksDoc map[string]any
+					if err := json.Unmarshal(hooksBytes, &hooksDoc); err != nil {
+						t.Fatalf("invalid agy hooks.json: %v", err)
+					}
+					group := hooksDoc["kernmd"].(map[string]any)
+					for _, ev := range []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"} {
+						if _, ok := group[ev]; !ok {
+							t.Fatalf("agy hooks.json missing event %s", ev)
+						}
+					}
+				case ClientClaude:
+					if kernmdEntry["_managedBy"] != "kernmd" {
+						t.Fatalf("client %s missing _managedBy on mcpServers.kernmd", client)
+					}
+					hooks := doc["hooks"].(map[string]any)
+					for _, ev := range []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"} {
+						if _, ok := hooks[ev]; !ok {
+							t.Fatalf("client %s missing hook event %s", client, ev)
+						}
 					}
 				}
 			}
@@ -622,5 +673,307 @@ func assertOnlyVaultFile(t *testing.T, vaultDir, expectedName string) {
 	}
 	if len(entries) != 1 || entries[0] != expectedName {
 		t.Fatalf("vault polluted! expected only [%s], got %v", expectedName, entries)
+	}
+}
+
+func TestOMPInstallStatusUninstallLifecycle(t *testing.T) {
+	homeDir := t.TempDir()
+	vaultDir := t.TempDir()
+	otherVault := t.TempDir()
+	registryPath := DefaultRegistryPath(homeDir)
+
+	if err := os.WriteFile(filepath.Join(vaultDir, "note.md"), []byte("# OMP\n"), 0o644); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+
+	mcpPath := filepath.Join(homeDir, ".omp", "agent", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
+		t.Fatalf("mkdir .omp/agent: %v", err)
+	}
+	initialMCP := `{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+  "disabledServers": ["legacy"],
+  "mcpServers": {
+    "grafana": {
+      "command": "mcp-grafana",
+      "args": ["--disable-write"]
+    }
+  }
+}
+`
+	if err := os.WriteFile(mcpPath, []byte(initialMCP), 0o644); err != nil {
+		t.Fatalf("write initial mcp.json: %v", err)
+	}
+
+	res, err := Install(InstallOptions{
+		Client:       ClientOMP,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+		Apply:        true,
+	})
+	if err != nil {
+		t.Fatalf("Install omp failed: %v", err)
+	}
+	if !res.Applied || res.Status != "present" {
+		t.Fatalf("unexpected omp install result: %+v", res)
+	}
+	if len(res.Notes) == 0 {
+		t.Fatalf("expected workflow notes for omp")
+	}
+	if len(res.Backups) != 1 || res.Backups[0] != mcpPath+".bak" {
+		t.Fatalf("expected backup %s.bak, got %v", mcpPath, res.Backups)
+	}
+
+	data, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatalf("read mcp.json: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("unmarshal mcp.json: %v", err)
+	}
+	if _, ok := parsed["$schema"]; !ok {
+		t.Fatalf("$schema lost in omp mcp.json")
+	}
+	if _, ok := parsed["disabledServers"]; !ok {
+		t.Fatalf("disabledServers lost in omp mcp.json")
+	}
+	if _, hasHooks := parsed["hooks"]; hasHooks {
+		t.Fatalf("hooks must not be written to omp mcp.json")
+	}
+	servers := parsed["mcpServers"].(map[string]any)
+	if _, ok := servers["grafana"]; !ok {
+		t.Fatalf("existing grafana server lost")
+	}
+	km := servers["kernmd"].(map[string]any)
+	allowedKeys := map[string]bool{"command": true, "args": true, "cwd": true, "env": true}
+	for k := range km {
+		if !allowedKeys[k] {
+			t.Fatalf("unexpected key %q in omp mcpServers.kernmd: %#v", k, km)
+		}
+	}
+	rawArgs := km["args"].([]any)
+	if len(rawArgs) != 3 || rawArgs[0] != "mcp" || rawArgs[1] != "--vault" || rawArgs[2] != vaultDir {
+		t.Fatalf("expected clean args [mcp --vault %s], got %#v", vaultDir, rawArgs)
+	}
+	if km["cwd"] != homeDir {
+		t.Fatalf("expected cwd=%q, got %#v", homeDir, km["cwd"])
+	}
+
+	statusWithVault, err := Status(InstallOptions{
+		Client:       ClientOMP,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+	})
+	if err != nil || statusWithVault.Status != "present" {
+		t.Fatalf("status with vault = %+v err=%v", statusWithVault, err)
+	}
+	statusNoVault, err := Status(InstallOptions{
+		Client:       ClientOMP,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		RegistryPath: registryPath,
+	})
+	if err != nil || statusNoVault.Status != "present" {
+		t.Fatalf("status without vault = %+v err=%v", statusNoVault, err)
+	}
+	statusOtherVault, err := Status(InstallOptions{
+		Client:       ClientOMP,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		VaultPath:    otherVault,
+		RegistryPath: registryPath,
+	})
+	if err != nil || statusOtherVault.Status != "incomplete" {
+		t.Fatalf("status with different vault = %+v err=%v, want incomplete", statusOtherVault, err)
+	}
+
+	unRes, err := Uninstall(InstallOptions{
+		Client:       ClientOMP,
+		HomeDir:      homeDir,
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+		Apply:        true,
+	})
+	if err != nil || !unRes.Applied || unRes.Status != "uninstalled" {
+		t.Fatalf("uninstall omp failed: res=%+v err=%v", unRes, err)
+	}
+	afterBytes, err := os.ReadFile(mcpPath)
+	if err != nil {
+		t.Fatalf("read mcp.json after uninstall: %v", err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal(afterBytes, &after); err != nil {
+		t.Fatalf("unmarshal mcp.json after uninstall: %v", err)
+	}
+	afterServers := after["mcpServers"].(map[string]any)
+	if _, ok := afterServers["kernmd"]; ok {
+		t.Fatalf("mcpServers.kernmd still present after uninstall")
+	}
+	if _, ok := afterServers["grafana"]; !ok {
+		t.Fatalf("user server grafana lost after uninstall")
+	}
+	skillPath := filepath.Join(homeDir, ".omp", "agent", "skills", "km-ingest", "SKILL.md")
+	if _, err := os.Stat(skillPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected omp skill removed, err=%v", err)
+	}
+	assertOnlyVaultFile(t, vaultDir, "note.md")
+
+	conflictHome := t.TempDir()
+	conflictMCP := filepath.Join(conflictHome, ".omp", "agent", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(conflictMCP), 0o755); err != nil {
+		t.Fatalf("mkdir conflict .omp/agent: %v", err)
+	}
+	if err := os.WriteFile(conflictMCP, []byte(`{"mcpServers":{"kernmd":{"command":"custom"}}}`), 0o644); err != nil {
+		t.Fatalf("write unmanaged omp mcp.json: %v", err)
+	}
+	if _, err := Install(InstallOptions{
+		Client:    ClientOMP,
+		HomeDir:   conflictHome,
+		VaultPath: vaultDir,
+		Apply:     true,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for unmanaged omp mcp.json, got %v", err)
+	}
+	if _, err := Install(InstallOptions{
+		Client:    ClientOMP,
+		HomeDir:   conflictHome,
+		VaultPath: vaultDir,
+		Apply:     true,
+		Force:     true,
+	}); err != nil {
+		t.Fatalf("force Install omp failed: %v", err)
+	}
+	if _, err := Uninstall(InstallOptions{
+		Client:    ClientOMP,
+		HomeDir:   conflictHome,
+		VaultPath: vaultDir,
+		Apply:     true,
+	}); err != nil {
+		t.Fatalf("uninstall omp after force failed: %v", err)
+	}
+	if _, err := os.Stat(conflictMCP); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty omp mcp.json removed on uninstall, err=%v", err)
+	}
+}
+
+func TestAgySeparateHooksInstallConflictAndUninstall(t *testing.T) {
+	homeDir := t.TempDir()
+	vaultDir := t.TempDir()
+	registryPath := DefaultRegistryPath(homeDir)
+
+	hooksPath := filepath.Join(homeDir, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o755); err != nil {
+		t.Fatalf("mkdir .gemini/config: %v", err)
+	}
+	userHooks := `{
+  "anti-slop": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo user-guard"
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+	if err := os.WriteFile(hooksPath, []byte(userHooks), 0o644); err != nil {
+		t.Fatalf("write initial agy hooks.json: %v", err)
+	}
+
+	res, err := Install(InstallOptions{
+		Client:       ClientAgy,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+		Apply:        true,
+	})
+	if err != nil || !res.Applied || res.Status != "present" {
+		t.Fatalf("install agy failed: res=%+v err=%v", res, err)
+	}
+
+	statusNoVault, err := Status(InstallOptions{
+		Client:       ClientAgy,
+		HomeDir:      homeDir,
+		BinaryPath:   "/usr/local/bin/kernmd",
+		RegistryPath: registryPath,
+	})
+	if err != nil || statusNoVault.Status != "present" {
+		t.Fatalf("agy status without vault = %+v err=%v", statusNoVault, err)
+	}
+
+	hooksBytes, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatalf("read agy hooks.json: %v", err)
+	}
+	var hooksDoc map[string]any
+	if err := json.Unmarshal(hooksBytes, &hooksDoc); err != nil {
+		t.Fatalf("unmarshal agy hooks.json: %v", err)
+	}
+	if _, ok := hooksDoc["anti-slop"]; !ok {
+		t.Fatalf("existing anti-slop group lost")
+	}
+	kmGroup := hooksDoc["kernmd"].(map[string]any)
+	ssList := kmGroup["SessionStart"].([]any)
+	ssItem := ssList[0].(map[string]any)
+	if ssItem["type"] != "command" {
+		t.Fatalf("expected flat SessionStart handler, got %#v", ssItem)
+	}
+	preList := kmGroup["PreToolUse"].([]any)
+	preItem := preList[0].(map[string]any)
+	if _, hasMatcher := preItem["matcher"]; !hasMatcher {
+		t.Fatalf("expected grouped PreToolUse with matcher, got %#v", preItem)
+	}
+
+	unRes, err := Uninstall(InstallOptions{
+		Client:       ClientAgy,
+		HomeDir:      homeDir,
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+		Apply:        true,
+	})
+	if err != nil || !unRes.Applied || unRes.Status != "uninstalled" {
+		t.Fatalf("uninstall agy failed: res=%+v err=%v", unRes, err)
+	}
+	afterHooksBytes, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatalf("read hooks.json after uninstall: %v", err)
+	}
+	var afterHooks map[string]any
+	if err := json.Unmarshal(afterHooksBytes, &afterHooks); err != nil {
+		t.Fatalf("unmarshal hooks.json after uninstall: %v", err)
+	}
+	if _, ok := afterHooks["kernmd"]; ok {
+		t.Fatalf("kernmd group still present in agy hooks.json")
+	}
+	if _, ok := afterHooks["anti-slop"]; !ok {
+		t.Fatalf("anti-slop group lost after agy uninstall")
+	}
+	mcpPath := filepath.Join(homeDir, ".gemini", "config", "mcp_config.json")
+	if _, err := os.Stat(mcpPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty agy mcp_config.json removed on uninstall, err=%v", err)
+	}
+
+	if err := os.WriteFile(hooksPath, []byte(`{"kernmd":{"Stop":[{"type":"command","command":"echo custom"}]}}`), 0o644); err != nil {
+		t.Fatalf("write unmanaged hooks.json: %v", err)
+	}
+	if _, err := Install(InstallOptions{
+		Client:       ClientAgy,
+		HomeDir:      homeDir,
+		VaultPath:    vaultDir,
+		RegistryPath: registryPath,
+		Apply:        true,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for unmanaged agy kernmd hook group, got %v", err)
 	}
 }
