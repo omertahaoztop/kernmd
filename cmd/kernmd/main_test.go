@@ -8,16 +8,19 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/omertahaoztop/kernmd/internal/clients"
+	"github.com/omertahaoztop/kernmd/internal/config"
 	"github.com/omertahaoztop/kernmd/internal/doctor"
 	"github.com/omertahaoztop/kernmd/internal/graph"
 	"github.com/omertahaoztop/kernmd/internal/hooks"
@@ -81,8 +84,11 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(stateDir, "config.yaml")); err != nil {
 		t.Fatalf("expected config.yaml in state dir: %v", err)
 	}
-	if !strings.Contains(out.String(), "--config ") || !strings.Contains(out.String(), filepath.Join(stateDir, "config.yaml")) {
-		t.Fatalf("init output missing --config hint: %s", out.String())
+	if !strings.Contains(out.String(), "Config written: "+filepath.Join(stateDir, "config.yaml")) {
+		t.Fatalf("init output missing config written path: %s", out.String())
+	}
+	if strings.Contains(out.String(), "Next: kernmd serve --config ") {
+		t.Fatalf("init output should not require --config in Next hint: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "index.sqlite")); err != nil {
 		t.Fatalf("expected index.sqlite in state dir: %v", err)
@@ -1190,4 +1196,319 @@ func mustJSONQuote(t *testing.T, s string) string {
 		t.Fatalf("json marshal %q: %v", s, err)
 	}
 	return string(b)
+}
+
+func clearCLIKernmdEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(k, "KERNMD_") {
+			continue
+		}
+		orig, had := os.LookupEnv(k)
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("unsetenv %s: %v", k, err)
+		}
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, orig)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+}
+
+func TestPerVaultConfigAutoDiscoveryWithoutConfigFlag(t *testing.T) {
+	clearCLIKernmdEnv(t)
+	t.Chdir(t.TempDir())
+
+	var embedCalls atomic.Int32
+	fakeOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Model != "bge-m3" {
+			http.Error(w, "unexpected model: "+req.Model, http.StatusBadRequest)
+			return
+		}
+		embedCalls.Add(1)
+		vecs := make([][]float32, len(req.Input))
+		for i, text := range req.Input {
+			lower := strings.ToLower(text)
+			if strings.Contains(lower, "proxmox") || strings.Contains(lower, "hypervisor") {
+				vecs[i] = []float32{1, 0, 0, 0}
+			} else {
+				vecs[i] = []float32{0, 1, 0, 0}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
+	}))
+	defer fakeOllama.Close()
+
+	vaultDir := filepath.Join(t.TempDir(), "kernmd-vault")
+	if err := os.MkdirAll(filepath.Join(vaultDir, "wiki"), 0o755); err != nil {
+		t.Fatalf("mkdir wiki: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(vaultDir, "notes"), 0o755); err != nil {
+		t.Fatalf("mkdir notes: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "wiki", "proxmox.md"), []byte("---\nid: proxmox\nkind: host\ntitle: Proxmox Cluster\nstatus: active\n---\n\nHypervisor nodes running ZFS storage.\n"), 0o644); err != nil {
+		t.Fatalf("write proxmox.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vaultDir, "notes", "backup.md"), []byte("---\ntitle: Backup Checklist\n---\n\nNightly offsite snapshot retention schedule.\n"), 0o644); err != nil {
+		t.Fatalf("write backup.md: %v", err)
+	}
+
+	ctx := context.Background()
+	var out, errOut bytes.Buffer
+
+	if code := run(ctx, []string{"init", vaultDir}, &out, &errOut); code != 0 {
+		t.Fatalf("init failed (%d): %s", code, errOut.String())
+	}
+	stateDir, err := config.DefaultStateDir(vaultDir)
+	if err != nil {
+		t.Fatalf("DefaultStateDir: %v", err)
+	}
+	cfgPath := filepath.Join(stateDir, "config.yaml")
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected config.yaml at %s: %v", cfgPath, err)
+	}
+	if !strings.Contains(out.String(), "Next: kernmd serve --local --vault ") || strings.Contains(out.String(), "--config ") {
+		t.Fatalf("unexpected init Next hint:\n%s", out.String())
+	}
+
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.yaml: %v", err)
+	}
+	updatedCfg := strings.Replace(string(rawCfg),
+		"embedding:\n    provider: none\n    base_url: \"\"\n    api_key: \"\"\n    model: \"\"\n    dimensions: 0\n    batch_size: 32\n    concurrency: 4\n    is_local: false",
+		"embedding:\n    provider: ollama\n    base_url: "+fakeOllama.URL+"\n    api_key: \"\"\n    model: bge-m3\n    dimensions: 4\n    batch_size: 32\n    concurrency: 4\n    is_local: true",
+		1,
+	)
+	if updatedCfg == string(rawCfg) {
+		t.Fatalf("failed to update embedding block in config.yaml:\n%s", string(rawCfg))
+	}
+	if err := os.WriteFile(cfgPath, []byte(updatedCfg), 0o600); err != nil {
+		t.Fatalf("write updated config.yaml: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"reindex", "--embeddings", "--vault", vaultDir, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("reindex --embeddings failed without --config (%d): %s", code, errOut.String())
+	}
+	if embedCalls.Load() == 0 {
+		t.Fatal("expected reindex --embeddings to call Ollama embedder")
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor", "--vault", vaultDir, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("doctor failed without --config (%d): %s", code, errOut.String())
+	}
+	var docRep doctor.Report
+	if err := json.Unmarshal(out.Bytes(), &docRep); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, out.String())
+	}
+	if docRep.EmbeddingStatus != "ok" {
+		t.Fatalf("doctor embedding_status = %q, want %q", docRep.EmbeddingStatus, "ok")
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"search", "hypervisor", "--vault", vaultDir, "--mode", "semantic", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("semantic search failed without --config (%d): %s", code, errOut.String())
+	}
+	var searchResp struct {
+		Hits  []search.Hit `json:"hits"`
+		Count int          `json:"count"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &searchResp); err != nil {
+		t.Fatalf("decode search json: %v\n%s", err, out.String())
+	}
+	if searchResp.Count == 0 || searchResp.Hits[0].Path != "wiki/proxmox.md" {
+		t.Fatalf("unexpected semantic search hits: %+v", searchResp)
+	}
+
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	readyCh := make(chan string, 1)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		var sOut, sErr bytes.Buffer
+		serveErrCh <- runServeWithReady(serveCtx, []string{
+			"--vault", vaultDir,
+			"--listen", "127.0.0.1:0",
+		}, &sOut, &sErr, func(addr string) {
+			readyCh <- addr
+		})
+	}()
+
+	var baseURL string
+	select {
+	case addr := <-readyCh:
+		baseURL = "http://" + addr
+	case err := <-serveErrCh:
+		t.Fatalf("serve exited prematurely: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for serve readiness")
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	triageResp, triageBody := mustGet(t, httpClient, baseURL+"/api/v1/triage")
+	if triageResp.StatusCode != http.StatusOK || !strings.Contains(string(triageBody), `"embedding_status":"ok"`) {
+		t.Fatalf("GET /api/v1/triage = %d: %s", triageResp.StatusCode, triageBody)
+	}
+	semResp, semBody := mustGet(t, httpClient, baseURL+"/api/v1/search?q=hypervisor&mode=semantic")
+	if semResp.StatusCode != http.StatusOK || !strings.Contains(string(semBody), "wiki/proxmox.md") {
+		t.Fatalf("GET /api/v1/search semantic = %d: %s", semResp.StatusCode, semBody)
+	}
+
+	cancelServe()
+	if err := <-serveErrCh; err != nil {
+		t.Fatalf("serve shutdown error: %v", err)
+	}
+
+	mcpCtx, cancelMCP := context.WithCancel(ctx)
+	defer cancelMCP()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	mcpErrCh := make(chan error, 1)
+	go func() {
+		var mErr bytes.Buffer
+		mcpErrCh <- runMCPWithTransport(mcpCtx, []string{"--vault", vaultDir}, &mErr, serverTransport)
+	}()
+
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "config-fix-test", Version: "0.1.0"}, nil)
+	cs, err := mcpClient.Connect(mcpCtx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("MCP connect: %v", err)
+	}
+	mcpTriage, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{Name: "km_triage", Arguments: map[string]any{}})
+	if err != nil || mcpTriage.IsError {
+		t.Fatalf("km_triage failed: err=%v res=%+v", err, mcpTriage)
+	}
+	if txt := mcpTriage.Content[0].(*mcp.TextContent).Text; !strings.Contains(txt, `"embedding_status": "ok"`) && !strings.Contains(txt, `"embedding_status":"ok"`) {
+		t.Fatalf("MCP km_triage did not see active embeddings: %s", txt)
+	}
+	mcpSearch, err := cs.CallTool(mcpCtx, &mcp.CallToolParams{
+		Name:      "km_search",
+		Arguments: map[string]any{"query": "hypervisor", "mode": "semantic"},
+	})
+	if err != nil || mcpSearch.IsError {
+		t.Fatalf("km_search semantic failed: err=%v res=%+v", err, mcpSearch)
+	}
+	if txt := mcpSearch.Content[0].(*mcp.TextContent).Text; !strings.Contains(txt, "wiki/proxmox.md") {
+		t.Fatalf("MCP km_search semantic missing proxmox note: %s", txt)
+	}
+	_ = cs.Close()
+	cancelMCP()
+	if err := <-mcpErrCh; err != nil {
+		t.Fatalf("mcp shutdown error: %v", err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("zero-flag single-vault doctor failed (%d): %s", code, errOut.String())
+	}
+	docRep = doctor.Report{}
+	if err := json.Unmarshal(out.Bytes(), &docRep); err != nil {
+		t.Fatalf("decode zero-flag doctor json: %v\n%s", err, out.String())
+	}
+	if docRep.EmbeddingStatus != "ok" {
+		t.Fatalf("zero-flag doctor embedding_status = %q, want %q", docRep.EmbeddingStatus, "ok")
+	}
+
+	overrideCfg := filepath.Join(t.TempDir(), "override.yaml")
+	if err := os.WriteFile(overrideCfg, []byte("vault_path: "+vaultDir+"\nembedding:\n  provider: none\n"), 0o600); err != nil {
+		t.Fatalf("write override config: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor", "--config", overrideCfg, "--vault", vaultDir, "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("doctor --config failed (%d): %s", code, errOut.String())
+	}
+	docRep = doctor.Report{}
+	if err := json.Unmarshal(out.Bytes(), &docRep); err != nil {
+		t.Fatalf("decode override doctor json: %v\n%s", err, out.String())
+	}
+	if docRep.EmbeddingStatus != "disabled" {
+		t.Fatalf("--config override embedding_status = %q, want %q", docRep.EmbeddingStatus, "disabled")
+	}
+
+	t.Run("env_config_override", func(t *testing.T) {
+		t.Setenv("KERNMD_CONFIG", overrideCfg)
+		var envOut, envErr bytes.Buffer
+		if code := run(ctx, []string{"doctor", "--vault", vaultDir, "--json"}, &envOut, &envErr); code != 0 {
+			t.Fatalf("doctor with KERNMD_CONFIG failed (%d): %s", code, envErr.String())
+		}
+		var envDoc doctor.Report
+		if err := json.Unmarshal(envOut.Bytes(), &envDoc); err != nil {
+			t.Fatalf("decode KERNMD_CONFIG doctor json: %v\n%s", err, envOut.String())
+		}
+		if envDoc.EmbeddingStatus != "disabled" {
+			t.Fatalf("KERNMD_CONFIG override embedding_status = %q, want %q", envDoc.EmbeddingStatus, "disabled")
+		}
+	})
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor", "--config", filepath.Join(t.TempDir(), "missing.yaml"), "--vault", vaultDir}, &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit when explicit --config does not exist")
+	}
+
+	srv2Ctx, cancelSrv2 := context.WithCancel(ctx)
+	defer cancelSrv2()
+	readyCh2 := make(chan string, 1)
+	serveErrCh2 := make(chan error, 1)
+	go func() {
+		var sOut, sErr bytes.Buffer
+		serveErrCh2 <- runServeWithReady(srv2Ctx, []string{
+			"--vault", vaultDir,
+			"--local=false",
+			"--listen", ":0",
+		}, &sOut, &sErr, func(addr string) {
+			readyCh2 <- addr
+		})
+	}()
+	select {
+	case <-readyCh2:
+	case err := <-serveErrCh2:
+		t.Fatalf("serve --local=false exited prematurely: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for serve --local=false readiness")
+	}
+	cancelSrv2()
+	if err := <-serveErrCh2; err != nil {
+		t.Fatalf("serve --local=false shutdown error: %v", err)
+	}
+
+	vault2Dir := filepath.Join(t.TempDir(), "second-vault")
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"init", vault2Dir}, &out, &errOut); code != 0 {
+		t.Fatalf("init second vault failed (%d): %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor"}, &out, &errOut); code == 0 {
+		t.Fatal("expected non-zero exit for ambiguous multi-vault doctor without --vault")
+	}
+	if !strings.Contains(errOut.String(), "multiple initialized vaults found") {
+		t.Fatalf("expected multiple-vault hint, got: %s", errOut.String())
+	}
 }

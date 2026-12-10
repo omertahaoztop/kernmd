@@ -11,6 +11,8 @@ import (
 
 func clearKernmdEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok || !strings.HasPrefix(k, "KERNMD_") {
@@ -374,5 +376,339 @@ embedding:
 				t.Fatalf("expected error for %s=%q", tc.key, tc.val)
 			}
 		})
+	}
+}
+
+func TestAutoDiscoverPerVaultConfig(t *testing.T) {
+	clearKernmdEnv(t)
+
+	vaultDir := filepath.Join(t.TempDir(), "kernmd-vault")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatalf("mkdir vault: %v", err)
+	}
+	sd, err := DefaultStateDir(vaultDir)
+	if err != nil {
+		t.Fatalf("DefaultStateDir: %v", err)
+	}
+	if err := os.MkdirAll(sd, 0o755); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	perVaultCfgPath := filepath.Join(sd, "config.yaml")
+	perVaultYAML := "vault_path: " + vaultDir + "\n" +
+		"state_dir: " + sd + "\n" +
+		"embedding:\n" +
+		"  provider: ollama\n" +
+		"  model: bge-m3\n" +
+		"  is_local: true\n"
+	if err := os.WriteFile(perVaultCfgPath, []byte(perVaultYAML), 0o600); err != nil {
+		t.Fatalf("write per-vault config: %v", err)
+	}
+
+	t.Run("via_vault_override", func(t *testing.T) {
+		cfg, err := Load("", Overrides{VaultPath: vaultDir})
+		if err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		if cfg.ConfigPath != perVaultCfgPath {
+			t.Fatalf("ConfigPath = %q, want %q", cfg.ConfigPath, perVaultCfgPath)
+		}
+		if cfg.Embedding.Provider != "ollama" || cfg.Embedding.Model != "bge-m3" || !cfg.Embedding.IsLocal {
+			t.Fatalf("unexpected embedding config: %+v", cfg.Embedding)
+		}
+	})
+
+	t.Run("via_env_vault_path", func(t *testing.T) {
+		t.Setenv("KERNMD_VAULT_PATH", vaultDir)
+		cfg, err := Load("", Overrides{})
+		if err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		if cfg.ConfigPath != perVaultCfgPath || cfg.Embedding.Provider != "ollama" || cfg.Embedding.Model != "bge-m3" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+	})
+
+	t.Run("via_symlinked_vault_path", func(t *testing.T) {
+		linkPath := filepath.Join(t.TempDir(), "vault-link")
+		if err := os.Symlink(vaultDir, linkPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		cfg, err := Load("", Overrides{VaultPath: linkPath})
+		if err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		if cfg.ConfigPath != perVaultCfgPath || cfg.Embedding.Provider != "ollama" {
+			t.Fatalf("unexpected config for symlinked vault: %+v", cfg)
+		}
+	})
+
+	t.Run("via_explicit_state_dir", func(t *testing.T) {
+		customState := filepath.Join(t.TempDir(), "custom-state")
+		if err := os.MkdirAll(customState, 0o755); err != nil {
+			t.Fatalf("mkdir custom state: %v", err)
+		}
+		customCfg := filepath.Join(customState, "config.yaml")
+		if err := os.WriteFile(customCfg, []byte("vault_path: "+vaultDir+"\nembedding:\n  provider: openai\n  model: text-embedding-3-small\n"), 0o600); err != nil {
+			t.Fatalf("write custom state config: %v", err)
+		}
+		cfg, err := Load("", Overrides{StateDir: customState})
+		if err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		if cfg.ConfigPath != customCfg || cfg.VaultPath != vaultDir || cfg.Embedding.Provider != "openai" {
+			t.Fatalf("unexpected config from state-dir: %+v", cfg)
+		}
+	})
+
+	t.Run("via_registry_custom_state_dir", func(t *testing.T) {
+		regVault := filepath.Join(t.TempDir(), "registered-vault")
+		regState := filepath.Join(t.TempDir(), "registered-state")
+		if err := os.MkdirAll(regVault, 0o755); err != nil {
+			t.Fatalf("mkdir regVault: %v", err)
+		}
+		if err := os.MkdirAll(regState, 0o755); err != nil {
+			t.Fatalf("mkdir regState: %v", err)
+		}
+		regCfgPath := filepath.Join(regState, "config.yaml")
+		if err := os.WriteFile(regCfgPath, []byte("vault_path: "+regVault+"\nstate_dir: "+regState+"\nembedding:\n  provider: ollama\n  model: nomic-embed-text\n"), 0o600); err != nil {
+			t.Fatalf("write reg config: %v", err)
+		}
+		dataRoot, err := defaultDataRoot()
+		if err != nil {
+			t.Fatalf("defaultDataRoot: %v", err)
+		}
+		regJSON := `{"vaults":[{"vault_path":` + `"` + filepath.ToSlash(regVault) + `"` + `,"state_dir":` + `"` + filepath.ToSlash(regState) + `"` + `}]}`
+		if err := os.WriteFile(filepath.Join(dataRoot, "registry.json"), []byte(regJSON), 0o600); err != nil {
+			t.Fatalf("write registry.json: %v", err)
+		}
+
+		cfg, err := Load("", Overrides{VaultPath: regVault})
+		if err != nil {
+			t.Fatalf("Load returned error: %v", err)
+		}
+		if cfg.ConfigPath != regCfgPath || cfg.StateDir != regState || cfg.Embedding.Model != "nomic-embed-text" {
+			t.Fatalf("unexpected registry-resolved config: %+v", cfg)
+		}
+	})
+}
+
+func TestConfigPrecedenceOrder(t *testing.T) {
+	clearKernmdEnv(t)
+
+	xdgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+
+	vaultA := filepath.Join(t.TempDir(), "vault-a")
+	vaultB := filepath.Join(t.TempDir(), "vault-b")
+	stateA, err := DefaultStateDir(vaultA)
+	if err != nil {
+		t.Fatalf("DefaultStateDir(vaultA): %v", err)
+	}
+	if err := os.MkdirAll(vaultA, 0o755); err != nil {
+		t.Fatalf("mkdir vaultA: %v", err)
+	}
+	if err := os.MkdirAll(vaultB, 0o755); err != nil {
+		t.Fatalf("mkdir vaultB: %v", err)
+	}
+	if err := os.MkdirAll(stateA, 0o755); err != nil {
+		t.Fatalf("mkdir stateA: %v", err)
+	}
+
+	globalPath, err := DefaultGlobalConfigPath()
+	if err != nil {
+		t.Fatalf("DefaultGlobalConfigPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(globalPath), 0o755); err != nil {
+		t.Fatalf("mkdir global config dir: %v", err)
+	}
+	if err := os.WriteFile(globalPath, []byte("vault_path: "+vaultA+"\nstate_dir: "+stateA+"\nembedding:\n  provider: ollama\n  model: global-model\n"), 0o600); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+
+	perVaultPath := filepath.Join(stateA, "config.yaml")
+	if err := os.WriteFile(perVaultPath, []byte("vault_path: "+vaultA+"\nstate_dir: "+stateA+"\nembedding:\n  provider: ollama\n  model: per-vault-model\n"), 0o600); err != nil {
+		t.Fatalf("write per-vault config: %v", err)
+	}
+
+	envCfgPath := filepath.Join(t.TempDir(), "env-config.yaml")
+	if err := os.WriteFile(envCfgPath, []byte("vault_path: "+vaultA+"\nembedding:\n  provider: ollama\n  model: env-config-model\n"), 0o600); err != nil {
+		t.Fatalf("write env config: %v", err)
+	}
+
+	explicitCfgPath := filepath.Join(t.TempDir(), "explicit-config.yaml")
+	if err := os.WriteFile(explicitCfgPath, []byte("vault_path: "+vaultA+"\nembedding:\n  provider: ollama\n  model: explicit-config-model\n"), 0o600); err != nil {
+		t.Fatalf("write explicit config: %v", err)
+	}
+
+	t.Run("explicit_beats_all", func(t *testing.T) {
+		t.Setenv("KERNMD_CONFIG", envCfgPath)
+		cfg, err := Load(explicitCfgPath, Overrides{VaultPath: vaultA})
+		if err != nil {
+			t.Fatalf("Load(explicit): %v", err)
+		}
+		if cfg.ConfigPath != explicitCfgPath || cfg.Embedding.Model != "explicit-config-model" {
+			t.Fatalf("explicit --config did not win: %+v", cfg)
+		}
+	})
+
+	t.Run("env_config_beats_per_vault_and_global", func(t *testing.T) {
+		t.Setenv("KERNMD_CONFIG", envCfgPath)
+		cfg, err := Load("", Overrides{VaultPath: vaultA})
+		if err != nil {
+			t.Fatalf("Load(KERNMD_CONFIG): %v", err)
+		}
+		if cfg.ConfigPath != envCfgPath || cfg.Embedding.Model != "env-config-model" {
+			t.Fatalf("KERNMD_CONFIG did not win: %+v", cfg)
+		}
+	})
+
+	t.Run("per_vault_beats_global_and_env_overrides_yaml", func(t *testing.T) {
+		cfg, err := Load("", Overrides{VaultPath: vaultA})
+		if err != nil {
+			t.Fatalf("Load(per-vault): %v", err)
+		}
+		if cfg.ConfigPath != perVaultPath || cfg.Embedding.Model != "per-vault-model" {
+			t.Fatalf("per-vault config did not beat global: %+v", cfg)
+		}
+
+		t.Setenv("KERNMD_EMBED_MODEL", "runtime-env-model")
+		cfg, err = Load("", Overrides{VaultPath: vaultA})
+		if err != nil {
+			t.Fatalf("Load(per-vault+env): %v", err)
+		}
+		if cfg.Embedding.Model != "runtime-env-model" {
+			t.Fatalf("KERNMD_EMBED_MODEL did not override per-vault YAML: %+v", cfg.Embedding)
+		}
+	})
+
+	t.Run("global_fallback_does_not_leak_state_dir", func(t *testing.T) {
+		cfg, err := Load("", Overrides{VaultPath: vaultB})
+		if err != nil {
+			t.Fatalf("Load(global fallback): %v", err)
+		}
+		if cfg.ConfigPath != globalPath || cfg.Embedding.Model != "global-model" {
+			t.Fatalf("global fallback failed: %+v", cfg)
+		}
+		wantStateB, err := DefaultStateDir(vaultB)
+		if err != nil {
+			t.Fatalf("DefaultStateDir(vaultB): %v", err)
+		}
+		if cfg.StateDir != wantStateB {
+			t.Fatalf("StateDir = %q, want %q (must not inherit vaultA state_dir %q)", cfg.StateDir, wantStateB, stateA)
+		}
+	})
+}
+
+func TestConfigErrorBehavior(t *testing.T) {
+	clearKernmdEnv(t)
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+	if _, err := Load(missing, Overrides{}); err == nil {
+		t.Fatal("expected error for missing explicit --config")
+	}
+
+	t.Setenv("KERNMD_CONFIG", missing)
+	if _, err := Load("", Overrides{}); err == nil {
+		t.Fatal("expected error for missing KERNMD_CONFIG")
+	}
+	t.Setenv("KERNMD_CONFIG", "")
+
+	vaultDir := filepath.Join(t.TempDir(), "corrupt-vault")
+	if err := os.MkdirAll(vaultDir, 0o755); err != nil {
+		t.Fatalf("mkdir vault: %v", err)
+	}
+	cfg, err := Load("", Overrides{VaultPath: vaultDir})
+	if err != nil {
+		t.Fatalf("expected missing auto-discovered config to succeed, got %v", err)
+	}
+	if cfg.ConfigPath != "" || cfg.Embedding.Provider != "none" {
+		t.Fatalf("unexpected defaults config: %+v", cfg)
+	}
+
+	sd, err := DefaultStateDir(vaultDir)
+	if err != nil {
+		t.Fatalf("DefaultStateDir: %v", err)
+	}
+	if err := os.MkdirAll(sd, 0o755); err != nil {
+		t.Fatalf("mkdir state dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sd, "config.yaml"), []byte("embedding: [invalid"), 0o600); err != nil {
+		t.Fatalf("write invalid yaml: %v", err)
+	}
+	if _, err := Load("", Overrides{VaultPath: vaultDir}); err == nil {
+		t.Fatal("expected parse error for invalid auto-discovered config.yaml")
+	}
+}
+
+func TestSingleVaultAndCWDAutoDiscovery(t *testing.T) {
+	clearKernmdEnv(t)
+
+	outsideDir := t.TempDir()
+	t.Chdir(outsideDir)
+
+	vault1 := filepath.Join(t.TempDir(), "vault-one")
+	if err := os.MkdirAll(vault1, 0o755); err != nil {
+		t.Fatalf("mkdir vault1: %v", err)
+	}
+	sd1, err := DefaultStateDir(vault1)
+	if err != nil {
+		t.Fatalf("DefaultStateDir(vault1): %v", err)
+	}
+	if err := os.MkdirAll(sd1, 0o755); err != nil {
+		t.Fatalf("mkdir sd1: %v", err)
+	}
+	cfg1Path := filepath.Join(sd1, "config.yaml")
+	if err := os.WriteFile(cfg1Path, []byte("vault_path: "+vault1+"\nstate_dir: "+sd1+"\nembedding:\n  provider: ollama\n  model: bge-m3\n"), 0o600); err != nil {
+		t.Fatalf("write cfg1: %v", err)
+	}
+
+	cfg, err := Load("", Overrides{})
+	if err != nil {
+		t.Fatalf("Load(single vault): %v", err)
+	}
+	if cfg.ConfigPath != cfg1Path || cfg.VaultPath != vault1 || cfg.Embedding.Model != "bge-m3" {
+		t.Fatalf("unexpected single-vault config: %+v", cfg)
+	}
+
+	vault2 := filepath.Join(t.TempDir(), "vault-two")
+	vault2Sub := filepath.Join(vault2, "wiki", "nested")
+	if err := os.MkdirAll(vault2Sub, 0o755); err != nil {
+		t.Fatalf("mkdir vault2Sub: %v", err)
+	}
+	sd2, err := DefaultStateDir(vault2)
+	if err != nil {
+		t.Fatalf("DefaultStateDir(vault2): %v", err)
+	}
+	if err := os.MkdirAll(sd2, 0o755); err != nil {
+		t.Fatalf("mkdir sd2: %v", err)
+	}
+	cfg2Path := filepath.Join(sd2, "config.yaml")
+	if err := os.WriteFile(cfg2Path, []byte("vault_path: "+vault2+"\nstate_dir: "+sd2+"\nembedding:\n  provider: ollama\n  model: second-model\n"), 0o600); err != nil {
+		t.Fatalf("write cfg2: %v", err)
+	}
+
+	vaults, err := DiscoverVaults()
+	if err != nil {
+		t.Fatalf("DiscoverVaults: %v", err)
+	}
+	if len(vaults) != 2 {
+		t.Fatalf("len(DiscoverVaults) = %d, want 2", len(vaults))
+	}
+
+	ambiguousCfg, err := Load("", Overrides{})
+	if err != nil {
+		t.Fatalf("Load(ambiguous): %v", err)
+	}
+	if ambiguousCfg.VaultPath != "" || ambiguousCfg.ConfigPath != "" {
+		t.Fatalf("expected empty vault/config when ambiguous, got %+v", ambiguousCfg)
+	}
+
+	t.Chdir(vault2Sub)
+	cwdCfg, err := Load("", Overrides{})
+	if err != nil {
+		t.Fatalf("Load(cwd inside vault2): %v", err)
+	}
+	if cwdCfg.ConfigPath != cfg2Path || cwdCfg.VaultPath != vault2 || cwdCfg.Embedding.Model != "second-model" {
+		t.Fatalf("unexpected CWD-resolved config: %+v", cwdCfg)
 	}
 }

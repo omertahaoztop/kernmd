@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gopkg.in/yaml.v3"
 
 	"github.com/omertahaoztop/kernmd/internal/api"
@@ -193,8 +194,9 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		cfg.VaultPath = absVault
 	}
 
+	explicitConfig := strings.TrimSpace(configPath) != "" || strings.TrimSpace(os.Getenv("KERNMD_CONFIG")) != ""
 	writtenConfig := ""
-	if configPath == "" {
+	if !explicitConfig {
 		defaultCfgPath := filepath.Join(cfg.StateDir, "config.yaml")
 		if _, statErr := os.Stat(defaultCfgPath); errors.Is(statErr, os.ErrNotExist) {
 			initCfg := cfg
@@ -211,6 +213,11 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 			}
 			writtenConfig = defaultCfgPath
 		}
+	}
+
+	effectiveConfig := writtenConfig
+	if effectiveConfig == "" {
+		effectiveConfig = cfg.ConfigPath
 	}
 
 	store, err := vault.NewStore(cfg.VaultPath, cfg.SensitiveDirs)
@@ -239,7 +246,7 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		}{
 			VaultPath:  cfg.VaultPath,
 			StateDir:   cfg.StateDir,
-			ConfigPath: writtenConfig,
+			ConfigPath: effectiveConfig,
 			DemoSeeded: demo,
 			Sync:       stats,
 		})
@@ -249,23 +256,22 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	_, _ = fmt.Fprintf(stdout, "State directory: %s\n", cfg.StateDir)
 	if writtenConfig != "" {
 		_, _ = fmt.Fprintf(stdout, "Config written: %s\n", writtenConfig)
+	} else if effectiveConfig != "" {
+		_, _ = fmt.Fprintf(stdout, "Config: %s\n", effectiveConfig)
 	}
 	_, _ = fmt.Fprintf(stdout, "Initial sync: added=%d updated=%d skipped=%d errors=%d\n",
 		stats.Added, stats.Updated, stats.Skipped, stats.Errors)
-	hintConfig := configPath
-	if hintConfig == "" {
-		hintConfig = writtenConfig
-		if hintConfig == "" {
-			defaultCfgPath := filepath.Join(cfg.StateDir, "config.yaml")
-			if _, statErr := os.Stat(defaultCfgPath); statErr == nil {
-				hintConfig = defaultCfgPath
-			}
+	switch {
+	case strings.TrimSpace(configPath) != "":
+		if strings.TrimSpace(stateDir) != "" {
+			_, _ = fmt.Fprintf(stdout, "Next: kernmd serve --config %q --local --vault %q --state-dir %q\n", configPath, cfg.VaultPath, cfg.StateDir)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "Next: kernmd serve --config %q --local --vault %q\n", configPath, cfg.VaultPath)
 		}
-	}
-	if hintConfig != "" {
-		_, _ = fmt.Fprintf(stdout, "Next: kernmd serve --config %q --local --vault %q --state-dir %q\n", hintConfig, cfg.VaultPath, cfg.StateDir)
-	} else {
+	case strings.TrimSpace(stateDir) != "":
 		_, _ = fmt.Fprintf(stdout, "Next: kernmd serve --local --vault %q --state-dir %q\n", cfg.VaultPath, cfg.StateDir)
+	default:
+		_, _ = fmt.Fprintf(stdout, "Next: kernmd serve --local --vault %q\n", cfg.VaultPath)
 	}
 	return nil
 }
@@ -299,15 +305,15 @@ func runServeWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 		ListenAddr: listenAddr,
 		LocalMode:  localMode,
 	}
-	cfg, err := config.Load(configPath, overrides)
+	cfg, err := loadCommandConfig(configPath, overrides)
 	if err != nil {
 		return err
 	}
+	if explicit["local"] {
+		cfg.LocalMode = localMode
+	}
 	if explicit["git-auto-sync"] {
 		cfg.GitAutoSync = gitAutoSync
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 	if cfg.LocalMode && !isLoopbackListenAddr(cfg.ListenAddr) {
 		return fmt.Errorf("--local requires a loopback listen address (127.0.0.1, ::1, or localhost), got %q", cfg.ListenAddr)
@@ -457,6 +463,10 @@ func runServeWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 }
 
 func runMCP(ctx context.Context, args []string, stderr io.Writer) error {
+	return runMCPWithTransport(ctx, args, stderr, nil)
+}
+
+func runMCPWithTransport(ctx context.Context, args []string, stderr io.Writer, transport mcp.Transport) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
@@ -472,15 +482,12 @@ func runMCP(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	env, err := openRuntimeEnv(ctx, cfg, true)
@@ -515,8 +522,14 @@ func runMCP(ctx context.Context, args []string, stderr io.Writer) error {
 		ServerVersion: version,
 	})
 
-	if err := svc.RunStdio(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
-		return err
+	var runErr error
+	if transport != nil {
+		runErr = svc.ServerForScope(mcpserver.ScopeReadWrite).Run(ctx, transport)
+	} else {
+		runErr = svc.RunStdio(ctx)
+	}
+	if runErr != nil && !errors.Is(runErr, context.Canceled) && ctx.Err() == nil {
+		return runErr
 	}
 	return nil
 }
@@ -568,15 +581,12 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(mode))
@@ -676,15 +686,12 @@ func runSync(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	env, err := openRuntimeEnv(ctx, cfg, false)
@@ -758,15 +765,12 @@ func runReindex(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	env, err := openRuntimeEnv(ctx, cfg, false)
@@ -831,15 +835,12 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 
 	explicit := visitedFlags(fs)
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	env, err := openRuntimeEnv(ctx, cfg, false)
@@ -931,15 +932,12 @@ func runBenchmark(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	normMode := strings.ToLower(strings.TrimSpace(mode))
@@ -968,6 +966,20 @@ func runBenchmark(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 	}
 	return nil
+}
+
+func loadCommandConfig(configPath string, overrides config.Overrides) (config.Config, error) {
+	cfg, err := config.Load(configPath, overrides)
+	if err != nil {
+		return config.Config{}, err
+	}
+	if strings.TrimSpace(cfg.VaultPath) == "" {
+		if vaults, listErr := config.DiscoverVaults(); listErr == nil && len(vaults) > 1 {
+			return config.Config{}, fmt.Errorf("multiple initialized vaults found (%d); pass --vault, --config, or set KERNMD_VAULT_PATH", len(vaults))
+		}
+		return config.Config{}, errors.New("vault path is required (pass --vault, --config, or set KERNMD_VAULT_PATH)")
+	}
+	return cfg, nil
 }
 
 func openRuntimeEnv(ctx context.Context, cfg config.Config, loadVec bool) (*runtimeEnv, error) {
@@ -1252,15 +1264,12 @@ func runGraphExport(ctx context.Context, args []string, stdout, stderr io.Writer
 		return fmt.Errorf("invalid audience %q (expected internal, public, or private)", audience)
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	env, err := openRuntimeEnv(ctx, cfg, false)
@@ -1318,15 +1327,12 @@ func runCheckpointCreate(ctx context.Context, args []string, stdout, stderr io.W
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	store, err := vault.NewStore(cfg.VaultPath, cfg.SensitiveDirs)
@@ -1363,15 +1369,12 @@ func runCheckpointList(ctx context.Context, args []string, stdout, stderr io.Wri
 		return err
 	}
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	list, err := inbox.ListCheckpoints(ctx, cfg.VaultPath)
@@ -1423,15 +1426,12 @@ func runCheckpointRestore(ctx context.Context, args []string, stdout, stderr io.
 	}
 	id := strings.TrimSpace(pos[0])
 
-	cfg, err := config.Load(configPath, config.Overrides{
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
 		VaultPath: vaultPath,
 		StateDir:  stateDir,
 	})
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(cfg.VaultPath) == "" {
-		return errors.New("vault path is required (pass --vault or set KERNMD_VAULT_PATH)")
 	}
 
 	store, err := vault.NewStore(cfg.VaultPath, cfg.SensitiveDirs)
