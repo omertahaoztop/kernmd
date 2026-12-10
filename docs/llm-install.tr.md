@@ -22,13 +22,14 @@ Dosya düzenlemeden, binary kurmadan veya yapay zeka istemcilerini bağlamadan �
 | **4. Arama ve gömüler** | **a) Yalnız yerel FTS5 (`none`)** (API anahtarı gerekmez, anında çevrimdışı başlar) *(Önerilen)* <br> **b) Yerel Ollama (`ollama`)** (yoğun anlamsal + RRF hibrit arama; özel notlar da yerelde gömülebilir) <br> **c) OpenAI uyumlu / OpenRouter (`openai`)** (uzak gömüler; `visibility: private` notları ve hassas klasörler yalnızca FTS5'te kalır) |
 | **5. Yapay zeka istemcileri (çoklu seçim, isteğe bağlı)** | `claude` (Claude Code), `codex` (OpenAI Codex), `agy` (Antigravity), `omp`, Atla |
 
-Kullanıcı yanıt vermeden hiçbir şey değiştirme.
+Kullanıcı yanıt vermeden hiçbir şey değiştirme. İstemci bağlantısını (Adım 4) bitirir bitirmez kurulumu kapatma. Hook, ajan kuralları, bilgi kaydetme ve arama alışkanlığı, gizlilik ile Git eşitleme tercihlerini belirlemek için mutlaka **Adım 5 (İş akışı entegrasyonu)** bölümünü uygula.
 
 ## Güvenlik sınırları
 
 - **Kasayı temiz tut:** `--state-dir` yolunu asla `--vault` içine verme. `kernmd`, `index.sqlite`, `config.yaml`, `receipts/` ve `registry.json` dosyalarını kasanın dışında (`~/.local/share/kernmd/` altında) tutar.
 - **Gizli değerler ortam değişkeninde durur:** Kasa içindeki Markdown dosyalarına veya Git geçmişine API anahtarı ya da Bearer token yazma. Her zaman ortam değişkeni (`KERNMD_EMBED_API_KEY`, `KERNMD_READ_TOKEN`, `KERNMD_WRITE_TOKEN`) kullan.
 - **İstemci kurulumunda önce ön izleme:** `kernmd clients install <istemci> --vault <yol>` komutunu her zaman önce `--apply` **olmadan** çalıştır. Planlanan değişiklikleri ve `.bak` yedek yollarını kullanıcıya gösterip onay aldıktan sonra `--apply` geç.
+- **Genel ajan kurallarına ve Git deposuna izinsiz dokunma:** Kullanıcı açıkça onaylamadan `~/.claude/CLAUDE.md`, `~/.omp/agent/AGENTS.md`, `~/.gemini/config/AGENTS.md`, `~/.codex/AGENTS.md` dosyalarını düzenleme ve mevcut klasörde `git init` çalıştırma.
 
 ---
 
@@ -107,18 +108,22 @@ kernmd init /kasa/yolu
 kernmd init /kasa/yolu --demo
 ```
 
-`kernmd init` durum dizini yolunu (`~/.local/share/kernmd/<vault-hash>/config.yaml`) ekrana basar.
+`kernmd init` durum dizini yolunu ekrana basar ve kasa dışındaki `~/.local/share/kernmd/<vault-hash>/config.yaml` dosyasını oluşturur. Tüm CLI komutları (`serve`, `mcp`, `search`, `sync`, `reindex`, `doctor`, `benchmark`, `graph export`, `checkpoint`) bu kasaya özgü `config.yaml` dosyasını `--vault` değerinden (ya da `--state-dir`, kasa içi çalışma dizini veya tek başlatılmış kasadan) otomatik bulur. Her komutta `--config` geçmek gerekmez. Açıkça `--config <yol>` veya `KERNMD_CONFIG` verildiğinde otomatik keşfi geçersiz kılar.
+
+> **İsteğe bağlı Git deposu:** `.git` dizini olmayan yeni kasalarda `doctor` bayatlık denetimi, özel referanslı anlık noktalar (`kernmd checkpoint` / `km_checkpoint`) ve `git_auto_sync` çalışmaz. Adım 5'te kullanıcıya Git başlatma seçeneğini sunarken bunu aklında tut.
 
 - **Kullanıcı yalnız `FTS5` seçtiyse:** Bu adımı atla.
-- **Kullanıcı `Ollama` seçtiyse:** `<state-dir>/config.yaml` dosyasını (kasa dışındadır) düzenle:
-  ```yaml
-  embedding:
-    provider: ollama
-    base_url: http://127.0.0.1:11434
-    model: bge-m3
-    is_local: true
-  ```
-  Ardından `kernmd reindex --embeddings --vault /kasa/yolu` komutunu çalıştır.
+- **Kullanıcı `Ollama` seçtiyse:**
+  - Ollama servisinin çalıştığından ve modelin indirildiğinden emin ol (ör. `ollama pull bge-m3`). Linux kurulumunda Ollama kurucusu mevcut kullanıcıyı `ollama` grubuna ekler. Grup üyeliğinin devreye girmesi için yeniden oturum açmak (veya yeni giriş kabuğu ya da `newgrp ollama` başlatmak) gerekebileceğini kullanıcıya hatırlat.
+  - `<state-dir>/config.yaml` dosyasını (kasa dışındadır) düzenle:
+    ```yaml
+    embedding:
+      provider: ollama
+      base_url: http://127.0.0.1:11434
+      model: bge-m3
+      is_local: true
+    ```
+  - Ardından `kernmd reindex --embeddings --vault /kasa/yolu` komutunu çalıştır (`<state-dir>/config.yaml` otomatik okunur, `--config` gerekmez).
 - **Kullanıcı `OpenAI uyumlu / OpenRouter` seçtiyse:** Anahtarı YAML içine yazmadan `<state-dir>/config.yaml` dosyasını düzenle:
   ```yaml
   embedding:
@@ -160,18 +165,30 @@ Linux üzerinde systemd için `kernmd` sistem kullanıcısını ve `/srv/vault` 
 
 ## Adım 4: Yapay zeka istemcilerini bağlama (ön izleme, onay, uygulama)
 
+Her istemcinin ayar yolları ve yerleşik hook desteği farklıdır:
+
+| İstemci | MCP ayarı | Skill dizini | Yerleşik yaşam döngüsü hook'ları | Genel kural dosyası |
+|---|---|---|---|---|
+| `claude` | `~/.claude/settings.json` | `~/.claude/skills/` | Var (`~/.claude/settings.json`) | `~/.claude/CLAUDE.md` |
+| `agy` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/` | Var (`~/.gemini/config/hooks.json`) | `~/.gemini/config/AGENTS.md` |
+| `omp` | `~/.omp/agent/mcp.json` | `~/.omp/agent/skills/` | Yok (`AGENTS.md` kuralları / `~/.omp/agent/extensions/*.ts`) | `~/.omp/agent/AGENTS.md` |
+| `codex` | `~/.codex/config.toml` | `~/.agents/skills/` | Yok (`AGENTS.md` kuralları) | `~/.codex/AGENTS.md` |
+
+İstemci MCP kayıtları `mcp --vault /kasa/yolu` argümanıyla çalışıp `<state-dir>/config.yaml` dosyasını otomatik keşfeder (`--config` gerekmez). `omp` için `kernmd`, tüm projelerin tek ortak MCP sunucusunu kullanması amacıyla `cwd` alanına kullanıcının ev dizinini yazar ve okunmayan boş hook kaydı eklemez.
+
 Kullanıcının seçtiği her istemci (`agy`, `omp`, `claude`, `codex`) için şu sırayı izle:
 
 1. Önce salt okunur planı al (**dosya değiştirmez**):
    ```bash
    kernmd clients install <istemci> --vault /kasa/yolu
    ```
-2. Hedef yapılandırma yollarını, `.bak` yedek planını, `km-ingest`, `km-lint`, `km-privacy` skill'lerini ve `~/.local/share/kernmd/registry.json` kaydını kullanıcıya göster.
+2. Hedef yapılandırma yollarını, `.bak` yedek planını, `km-ingest`, `km-lint`, `km-privacy` skill'lerini, `~/.local/share/kernmd/registry.json` kaydını ve komutun bastığı iş akışı notlarını kullanıcıya göster.
 3. Açık onaydan sonra uygula ve doğrula:
    ```bash
    kernmd clients install <istemci> --vault /kasa/yolu --apply
    kernmd clients status <istemci> --vault /kasa/yolu
    ```
+   (`kernmd clients status <istemci>` komutu `--vault` olmadan da yönetilen kayıtları denetler.)
 
 Yönetilen istemci kayıtlarını kaldırmak için:
 
@@ -181,13 +198,59 @@ kernmd clients uninstall <istemci> --vault /kasa/yolu --apply
 
 ---
 
-## Adım 5: Bitirmeden önce doğrula
+## Adım 5: Etkileşimli iş akışı entegrasyonu (bitirmeden önce sor)
+
+Adım 4 bitince kurulumu hemen sonlandırma. `kernmd`'nin neleri kendiliğinden yaptığını ve nelerin açık alışkanlık ya da ajan kuralı gerektirdiğini kullanıcıya kısaca anlatıp günlük akışına nasıl bağlayacağını sor.
+
+### Önce bu kısa özeti paylaş
+
+- **Kutudan çıktığı anda otomatik olanlar:** `kernmd serve` kasa içindeki `.md` değişikliklerini anında dizinler (gömü açıksa yeniden gömer). Bağlı MCP araçları (`km_search`, `km_read`, `km_write`, `km_context` vb.) oturumlar boyunca hazırdır. Hook destekli istemcilerde (`claude`, `agy`) yaşam döngüsü hook'ları kasa dizininde oturum açıldığında özet bağlam enjekte eder, ham grep aramalarını `km_search` aracına yönlendirir, düzenlenen kasa notlarını tarar ve yalnızca üstveri içeren `Stop` kayıtları tutar.
+- **Otomatik yapılmayanlar:** `kernmd` terminal oturumlarını, kabuk komutlarını veya sohbet geçmişini sessizce kasaya kaydetmez. İş özeti, olay kaydı veya mimari karar yazmak için açık araç çağrısı (`km_write`, `km_inbox_add`, `km_checkpoint`) ya da ajana ne zaman kayıt atacağını söyleyen bir kural gerekir.
+
+### Kullanıcıya iş akışını sor
+
+Aşağıdaki dört soruyu tek kısa mesajda sor. Kullanıcı onaylamadan genel kural dosyalarını düzenleme ve `git init` çalıştırma:
+
+1. **Hook ve istemci davranışı:**
+   - `claude` / `agy` için: Adım 4'te kurulan yerleşik hook'ların beklentisine uyduğunu doğrula. `kernmd hook` varsayılan olarak kayıtlı kasalar dışında sessiz kalır (`KERNMD_SKIP=1` her yerde susturur), `--vault` bayrağını kabul eder, başka bir proje dizininden kayıtlı kasa içindeki dosyaya dokunulduğunda `pre-tool-use`/`post-tool-use`/`stop` tetikler ve `stop` yalnızca `<state-dir>/receipts/YYYY-MM.jsonl` dosyasına üstveri yazar.
+   - `omp` / `codex` için: Bu istemcilerin `settings.json` hook'larını çalıştırmadığını netleştir. İş akışı otomasyonu `AGENTS.md` kurallarıyla (`omp` tarafında ayrıca isteğe bağlı `~/.omp/agent/extensions/*.ts` eklentileriyle) yapılır.
+2. **Bilgi kaydetme alışkanlığı (ajan kuralları):**
+   - **a) Yalnızca elle:** Kullanıcı özellikle istediğinde kasaya not yazılır.
+   - **b) İş sonu / olay sonrası kayıt kuralı:** İstemcinin genel kural dosyasına (`~/.omp/agent/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/config/AGENTS.md` veya `~/.codex/AGENTS.md`), önemli bir iş, karar ya da olay bittiğinde kısa not yazmayı veya önermeyi (`km_write` / `km_inbox_add`) ve riskli toplu düzenlemelerden önce `km_checkpoint` almayı söyleyen kısa bir blok ekle.
+   - Eklenen her kuralda gizlilik sınırı açıkça yer alsın: hassas notları `visibility: private` işaretle (veya `private/`, `secrets/` klasörüne koy), Markdown notlarına asla ham parola, API anahtarı veya token yazma.
+3. **Geri çağırma alışkanlığı (projeler arası arama):**
+   - Tekrarlayan soruları yanıtlamadan ya da bilinen sunucu, servis ve projelerde hata ayıklamadan önce `km_search` / `km_context` ile kasayı taramayı söyleyen bir kural eklenip eklenmeyeceğini sor. MCP genel kurulduğunda bu arama her proje dizininden çalışır.
+4. **Git geçmişi ve otomatik eşitleme:**
+   - `/kasa/yolu` henüz bir Git deposu değilse not geçmişi, `doctor` bayatlık denetimi ve `km_checkpoint` için `git -C /kasa/yolu init` çalıştırılmasını isteyip istemediğini sor.
+   - Uzak Git deposu kullanacaksa periyodik `git_auto_sync` (`<state-dir>/config.yaml` içinde `git_auto_sync: 5m` veya `kernmd serve --git-auto-sync 5m`) açmak isteyip istemediğini sor.
+
+Kullanıcı ajan kuralı eklemek isterse genel kural dosyasına ekleyeceğin tam bloğu önce gösterip onay aldıktan sonra yaz:
+
+```markdown
+## kernmd bilgi kasası
+- Tekrarlayan soruları yanıtlamadan veya bilinen sunucu, servis ve projelerde hata ayıklamadan önce kasayı `km_search` ya da `km_context` ile tara.
+- Bir olay çözüldüğünde, mimari karar alındığında veya önemli bir iş bittiğinde `km_write` ile kısa not kaydetmeyi öner (ham kaynakları `km_inbox_add` ile al).
+- Toplu veya riskli kasa düzenlemelerinden önce `km_checkpoint` ile anlık nokta oluştur.
+- Hassas notları `visibility: private` işaretle (veya `private/` ya da `secrets/` altına koy). Markdown notlarına asla ham parola, API anahtarı veya token yazma.
+```
+
+---
+
+## Adım 6: Bitirmeden önce doğrula
 
 İlgili tüm kontrolleri çalıştırıp gerçek çıktıları raporla:
 
 ```bash
 kernmd --version
 kernmd doctor --vault /kasa/yolu --json
+```
+
+`doctor` çıktısındaki `embedding_status` değerinin seçilen arama kipiyle uyuştuğunu doğrula (`<state-dir>/config.yaml` dosyası `--config` vermeden otomatik okunur).
+
+Bağlanan her yapay zeka istemcisi için:
+
+```bash
+kernmd clients status <istemci> --vault /kasa/yolu
 ```
 
 `kernmd serve` çalışıyorsa sağlık ucunu kontrol et:

@@ -10,7 +10,7 @@ A single-binary Markdown knowledge engine written in pure Go (`CGO_ENABLED=0`). 
 
 ## For LLMs (One-Prompt Setup)
 
-Paste this prompt into Claude Code, Codex, Antigravity (`agy`), OMP, or Cursor to have your agent inspect your machine, ask you which setup options you prefer, install `kernmd`, and verify the result:
+Paste this prompt into Claude Code, Codex, Antigravity (`agy`), OMP, or Cursor to have your agent inspect your machine, ask you which setup options and workflow rules you prefer, install `kernmd`, and verify the result:
 
 ```text
 Read https://raw.githubusercontent.com/omertahaoztop/kernmd/main/docs/llm-install.md
@@ -21,6 +21,7 @@ Ask me first before running any install or config commands:
 3. Vault path (existing Markdown/Obsidian folder, new vault, or demo vault)
 4. Search mode (offline FTS5 vs local Ollama vs OpenAI-compatible/OpenRouter embeddings)
 5. Optional AI client integration (claude, codex, agy, omp) — always preview dry-run before --apply.
+After installation, walk me through workflow integration (hooks, AGENTS.md/CLAUDE.md capture & recall rules, privacy guardrails, and optional Git init/auto-sync) before finishing.
 ```
 
 See [`docs/llm-install.md`](docs/llm-install.md) for the full agent playbook and verification checks.
@@ -44,7 +45,7 @@ See [`docs/llm-install.md`](docs/llm-install.md) for the full agent playbook and
 - **Privacy & supersession gates:** `visibility: private` notes and sensitive folders (`kasa`, `sifre`, `secrets`, `credentials`, `private`, `finans`, `vault-secrets`) never leave for remote embedding APIs and stay hidden from `read`-scoped clients; active `supersedes` links filter stale notes out by default.
 - **Non-destructive frontmatter & SHA-256 writes:** Kanban drags and metadata updates patch only target lines, preserving unknown YAML keys, comments, and tag formatting with atomic `ExpectedChecksum` / `If-Match` conflict protection.
 - **Built-in capture & safety:** `tasks/` Kanban + sortable list, `raw/` inbox with SSRF-safe URL clipper, `nosniff`/`sandbox` asset serving, `sources:` compilation status, and private-ref Git checkpoints (`refs/kernmd/checkpoints/`).
-- **Multi-client AI wiring:** `kernmd clients install <agy|omp|claude|codex>` defaults to dry-run (`--plan`), guards against symlinks/conflicts, backs up existing configs (`.bak`), installs `km-ingest`/`km-lint`/`km-privacy` skills, and records metadata-only `Stop` receipts.
+- **Multi-client AI wiring:** `kernmd clients install <agy|omp|claude|codex>` defaults to dry-run preview (requires `--apply`), guards against symlinks/conflicts, backs up existing configs (`.bak`), installs `km-ingest`/`km-lint`/`km-privacy` skills, and wires lifecycle hooks on hook-capable clients (`claude`, `agy`) with metadata-only `Stop` receipts.
 
 ## Quickstart
 
@@ -124,7 +125,14 @@ Runs as unprivileged user `kernmd` with `ProtectSystem=strict`, `NoNewPrivileges
 
 ## Agent Clients & Lifecycle Hooks
 
-Wire `agy`, `omp`, `claude`, or `codex` without writing dotfiles inside your vault (mappings live in `~/.local/share/kernmd/registry.json`):
+Wire `agy`, `omp`, `claude`, or `codex` without writing dotfiles inside your vault (mappings live in `~/.local/share/kernmd/registry.json`, and MCP entries auto-discover `<state-dir>/config.yaml` from `--vault`):
+
+| Client | MCP config | Skills | Lifecycle hooks | Workflow rules |
+|---|---|---|---|---|
+| `claude` | `~/.claude/settings.json` | `~/.claude/skills/` | `~/.claude/settings.json` | `~/.claude/CLAUDE.md` |
+| `agy` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/` | `~/.gemini/config/hooks.json` | `~/.gemini/config/AGENTS.md` |
+| `omp` | `~/.omp/agent/mcp.json` | `~/.omp/agent/skills/` | None (`AGENTS.md` / `~/.omp/agent/extensions/*.ts`) | `~/.omp/agent/AGENTS.md` |
+| `codex` | `~/.codex/config.toml` | `~/.agents/skills/` | None (`AGENTS.md`) | `~/.codex/AGENTS.md` |
 
 ```bash
 # Preview planned changes (dry-run default)
@@ -133,12 +141,12 @@ kernmd clients install claude --vault /path/to/vault
 # Apply config, .bak backup, skills (km-ingest, km-lint, km-privacy), and vault registration
 kernmd clients install claude --vault /path/to/vault --apply
 
-# Inspect status or revert cleanly
-kernmd clients status claude --vault /path/to/vault
+# Inspect status (--vault is optional) or revert cleanly
+kernmd clients status claude
 kernmd clients uninstall claude --vault /path/to/vault --apply
 ```
 
-- **Scoped silence:** `kernmd hook` prints nothing when `KERNMD_SKIP=1` is set or when `cwd` is outside registered vaults.
+- **Scoped silence & cross-project matching:** `kernmd hook` accepts `--vault` in addition to `--cwd`, prints nothing when `KERNMD_SKIP=1` is set or in unrelated directories, and triggers `pre-tool-use`/`post-tool-use`/`stop` when targeting files inside a registered vault even from another project `cwd`.
 - **`session-start`:** Injects a character-budgeted vault summary wrapped in `<kernmd_context type="reference_data">`, excluding `visibility: private`.
 - **`pre-tool-use` / `post-tool-use`:** Nudges raw grep/shell vault searches toward `km_search` (max 3/session) and lints edited Markdown without echoing secrets.
 - **`stop` & `receipts`:** Appends metadata-only JSONL receipts (`timestamp`, `client`, `session_id`, `path`, `sha256`, `visibility`, `trust`, `action`, `reason`) to `<state-dir>/receipts/YYYY-MM.jsonl`.
@@ -150,7 +158,7 @@ kernmd clients uninstall claude --vault /path/to/vault --apply
 
 | Command | Description |
 |---|---|
-| `kernmd init <vault> [--demo] [--state-dir PATH] [--json]` | Creates external state dir + `config.yaml` (with `--demo`, seeds sample notes) and syncs. |
+| `kernmd init <vault> [--demo] [--state-dir PATH] [--json]` | Creates external state dir + auto-discovered `config.yaml` (with `--demo`, seeds sample notes) and syncs. |
 | `kernmd serve [--local] [--vault PATH] [--state-dir PATH] [--listen ADDR] [--config PATH] [--git-auto-sync DUR]` | Runs initial sync, watcher, optional git auto-sync, Web UI, REST API, and `/mcp`. |
 | `kernmd mcp [--vault PATH] [--state-dir PATH] [--config PATH]` | Serves MCP over stdio (`readwrite` scope). |
 | `kernmd search <query> [--mode hybrid\|text\|semantic\|title\|permalink] [--lines N] [--json]` | Searches with filters (`--kind`, `--status`, `--project`, `--path-prefix`, `--tags`, `--since`, `--audience`). |
@@ -161,7 +169,7 @@ kernmd clients uninstall claude --vault /path/to/vault --apply
 | `kernmd checkpoint create [--label TEXT] \| list [--json] \| restore <id>` | Manages private-ref Git checkpoints under `refs/kernmd/checkpoints/`. |
 | `kernmd clients install\|uninstall <agy\|omp\|claude\|codex> [--vault PATH] [--apply] [--force] [--json]` | Plans (dry-run default) or applies MCP, hook, skill pack, and registry wiring. |
 | `kernmd clients status [agy\|omp\|claude\|codex] [--vault PATH] [--json]` | Reports `present`, `incomplete`, or `conflict` across client config, skills, and registry. |
-| `kernmd hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--client NAME] [--cwd PATH] [--json]` | Runs scoped lifecycle hooks (also reads JSON payloads from stdin). |
+| `kernmd hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--client NAME] [--cwd PATH] [--vault PATH] [--json]` | Runs scoped lifecycle hooks (also reads JSON payloads from stdin). |
 | `kernmd receipts [--vault PATH] [--state-dir PATH] [--limit N] [--json]` | Lists metadata-only `Stop` activation receipts from `<state-dir>/receipts/YYYY-MM.jsonl`. |
 | `kernmd benchmark <questions.json> [--mode hybrid\|text\|semantic] [--top-k 5] [--json]` | Evaluates precision@K and `forbidden_paths` negative assertions. |
 | `kernmd version` | Prints the embedded binary version. |
@@ -182,10 +190,11 @@ Authenticated endpoints under `/api/v1/`:
 <details>
 <summary><strong>Configuration (`config.yaml` & `KERNMD_*` env vars)</strong></summary>
 
-Resolved in order: defaults -> YAML (`--config`) -> environment variables -> CLI flags.
+Config file resolution: explicit `--config` -> `KERNMD_CONFIG` -> auto-discovered per-vault `<state-dir>/config.yaml` (from `--state-dir`, `--vault`, a working directory inside a vault, or a single initialized vault) -> global `$XDG_CONFIG_HOME/kernmd/config.yaml` (`~/.config/kernmd/config.yaml`) -> defaults. Value precedence: defaults -> YAML -> `KERNMD_*` env vars -> CLI flags.
 
 | YAML key | Environment variable | Default | Notes |
 |---|---|---|---|
+| *(CLI `--config`)* | `KERNMD_CONFIG` | Auto-discovered | Explicit YAML config path (overrides per-vault discovery) |
 | `vault_path` | `KERNMD_VAULT_PATH` | `""` | Path to Markdown vault |
 | `state_dir` | `KERNMD_STATE_DIR` | `~/.local/share/kernmd/<hash12>` | Must be outside `vault_path` |
 | `listen_addr` | `KERNMD_LISTEN_ADDR` | `:7474` (`127.0.0.1:7474` local) | HTTP listen address |

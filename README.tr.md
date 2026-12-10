@@ -10,7 +10,7 @@ Saf Go (`CGO_ENABLED=0`) ile yazılmış tek binary Markdown bilgi motoru. Düz 
 
 ## LLM için tek prompt ile kurulum
 
-Şu promptu Claude Code, Codex, Antigravity (`agy`), OMP veya Cursor içine yapıştır. Ajan makineni inceler, tercihlerini sorar, `kernmd`'yi kurup doğrulama testini çalıştırır:
+Şu promptu Claude Code, Codex, Antigravity (`agy`), OMP veya Cursor içine yapıştır. Ajan makineni inceler, kurulum ve iş akışı tercihlerini sorar, `kernmd`'yi kurup doğrulama testini çalıştırır:
 
 ```text
 https://raw.githubusercontent.com/omertahaoztop/kernmd/main/docs/llm-install.tr.md
@@ -20,7 +20,8 @@ Herhangi bir kurulum veya yapılandırma komutu çalıştırmadan önce bana sor
 2. Çalışma kipi (yerel masaüstü veya token korumalı sunucu)
 3. Kasa yolu (mevcut Markdown/Obsidian klasörü, yeni boş kasa veya demo kasa)
 4. Arama kipi (yalnız FTS5, yerel Ollama veya OpenAI uyumlu / OpenRouter gömüleri)
-5. İsteğe bağlı yapay zeka istemci bağlantısı (claude, codex, agy, omp) (--apply öncesi her zaman --plan çıktısını göster).
+5. İsteğe bağlı yapay zeka istemci bağlantısı (claude, codex, agy, omp) (--apply öncesi her zaman ön izleme çıktısını göster).
+Kurulumu kapatmadan önce iş akışı entegrasyonunu da sor (hook'lar, AGENTS.md/CLAUDE.md kayıt ve arama kuralları, gizlilik sınırları ve isteğe bağlı Git başlatma/otomatik eşitleme).
 ```
 
 Tam ajan kılavuzu ve doğrulama adımları [`docs/llm-install.tr.md`](docs/llm-install.tr.md) içinde duruyor.
@@ -42,9 +43,9 @@ Tam ajan kılavuzu ve doğrulama adımları [`docs/llm-install.tr.md`](docs/llm-
 - **Kasaya dokunmaz:** Mevcut Obsidian kasalarını veya düz Markdown klasörlerini olduğu yerde dizinler. SQLite veritabanı (`index.sqlite`), yapılandırma ve hook kayıtları kasanın dışında kalır.
 - **Türkçe ve teknik metne uygun hibrit arama:** FTS5 içinde `İ/I/ı/i` ile Türkçe noktalama işaretlerini katlarken `192.0.2.10`, `dc1-fw1` veya `--dry-run` gibi teknik terimleri sözdizimi hatasına düşmeden bulur. İsteğe bağlı olarak Ollama veya OpenAI uyumlu vektör gömüleriyle RRF sıralamasında birleşir.
 - **Gizlilik ve eskime süzgeci:** `visibility: private` işaretli notlar ile `kasa`, `sifre`, `secrets`, `credentials`, `private`, `finans`, `vault-secrets` klasörleri dış embedding API'lerine gönderilmez ve salt okunur istemcilerden gizlenir. Aktif `supersedes` bağlantısı olan eski notlar aramalardan varsayılan olarak elenir.
-- **Tahribatsız frontmatter ve SHA-256 yazımı:** Kanban sürüklemeleri ve üstveri güncellemeleri yalnızca ilgili satırı değiştirir; bilinmeyen YAML anahtarlarını, yorumları ve etiket biçimini bozmaz. Eşzamanlı yazmalar `ExpectedChecksum` ve `If-Match` ile korunur.
+- **Tahribatsız frontmatter ve SHA-256 yazımı:** Kanban sürüklemeleri ve üstveri güncellemeleri yalnızca ilgili satırı değiştirip bilinmeyen YAML anahtarlarını, yorumları ve etiket biçimini korur. Eşzamanlı yazmalar `ExpectedChecksum` ve `If-Match` ile korunur.
 - **Yerleşik yakalama ve güvenlik:** `tasks/` Kanban panosu ve sıralanabilir liste görünümü, SSRF korumalı URL kırpıcılı `raw/` gelen kutusu, `nosniff`/`sandbox` dosya sunumu, `sources:` derleme durumu ve özel Git referansı (`refs/kernmd/checkpoints/`) altında anlık nokta yönetimi sunar.
-- **Çoklu istemci desteği:** `kernmd clients install <agy|omp|claude|codex>` komutu varsayılan olarak önizleme (`--plan`) çıktısı verir. Sembolik bağ çakışmalarını engeller, mevcut ayarların `.bak` yedeğini alır, `km-ingest`, `km-lint` ve `km-privacy` skill'lerini kurar, yalnızca üstveri tutan `Stop` kayıtlarını yazar.
+- **Çoklu istemci desteği:** `kernmd clients install <agy|omp|claude|codex>` komutu varsayılan olarak ön izleme çıktısı verir (`--apply` ile yazar). Sembolik bağ çakışmalarını engeller, mevcut ayarların `.bak` yedeğini alır, `km-ingest`, `km-lint` ve `km-privacy` skill'lerini kurar, hook destekli istemcilerde (`claude`, `agy`) yalnızca üstveri tutan `Stop` kayıtlarını bağlar.
 
 ## Hızlı başlangıç
 
@@ -124,7 +125,14 @@ Birim dosyası `kernmd` kullanıcısıyla `ProtectSystem=strict`, `NoNewPrivileg
 
 ## Ajan istemcileri ve yaşam döngüsü hook'ları
 
-Kasa içine nokta dosya yazmadan `agy`, `omp`, `claude` veya `codex` bağla (eşlemeler `~/.local/share/kernmd/registry.json` dosyasında tutulur):
+Kasa içine nokta dosya yazmadan `agy`, `omp`, `claude` veya `codex` bağla. Eşlemeler `~/.local/share/kernmd/registry.json` dosyasında tutulur ve MCP kayıtları `--vault` üzerinden `<state-dir>/config.yaml` dosyasını otomatik keşfeder:
+
+| İstemci | MCP ayarı | Skill dizini | Yaşam döngüsü hook'ları | İş akışı kuralları |
+|---|---|---|---|---|
+| `claude` | `~/.claude/settings.json` | `~/.claude/skills/` | `~/.claude/settings.json` | `~/.claude/CLAUDE.md` |
+| `agy` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/` | `~/.gemini/config/hooks.json` | `~/.gemini/config/AGENTS.md` |
+| `omp` | `~/.omp/agent/mcp.json` | `~/.omp/agent/skills/` | Yok (`AGENTS.md` / `~/.omp/agent/extensions/*.ts`) | `~/.omp/agent/AGENTS.md` |
+| `codex` | `~/.codex/config.toml` | `~/.agents/skills/` | Yok (`AGENTS.md`) | `~/.codex/AGENTS.md` |
 
 ```bash
 # Planlanan değişiklikleri gör (varsayılan ön izleme)
@@ -133,12 +141,12 @@ kernmd clients install claude --vault /kasa/yolu
 # Ayarları, .bak yedeklerini, skill paketlerini (km-ingest, km-lint, km-privacy) ve kasa kaydını uygula
 kernmd clients install claude --vault /kasa/yolu --apply
 
-# Durumu denetle veya temiz kaldır
-kernmd clients status claude --vault /kasa/yolu
+# Durumu denetle (--vault isteğe bağlı) veya temiz kaldır
+kernmd clients status claude
 kernmd clients uninstall claude --vault /kasa/yolu --apply
 ```
 
-- **Kapsamlı sessizlik:** `KERNMD_SKIP=1` ayarlıysa veya çalışma dizini kayıtlı kasaların dışındaysa `kernmd hook` çıktı üretmez.
+- **Kapsamlı sessizlik ve projeler arası eşleme:** `kernmd hook`, `--cwd` yanında `--vault` bayrağını da kabul eder. `KERNMD_SKIP=1` ayarlıysa veya ilgisiz proje dizinindeyse sessiz kalır. Başka bir proje dizininden kayıtlı kasa içindeki dosyaya erişildiğinde `pre-tool-use`, `post-tool-use` ve `stop` tetiklenir.
 - **`session-start`:** `visibility: private` notlarını dışarıda bırakarak karakter bütçeli kasa özetini `<kernmd_context type="reference_data">` etiketinde enjekte eder.
 - **`pre-tool-use` / `post-tool-use`:** Kasa içindeki ham `grep` veya kabuk aramalarını `km_search` kullanımına yönlendirir (oturum başına en fazla 3 kez) ve düzenlenen Markdown dosyalarını gizli değer yazdırmadan tarar.
 - **`stop` ve `receipts`:** `<state-dir>/receipts/YYYY-MM.jsonl` dosyasına yalnızca üstveri tutan aktivasyon kayıtları (`timestamp`, `client`, `session_id`, `path`, `sha256`, `visibility`, `trust`, `action`, `reason`) ekler.
@@ -150,7 +158,7 @@ kernmd clients uninstall claude --vault /kasa/yolu --apply
 
 | Komut | Açıklama |
 |---|---|
-| `kernmd init <vault> [--demo] [--state-dir PATH] [--json]` | Kasa dışında durum dizini + `config.yaml` oluşturur (`--demo` örnek notlar açar) ve dizinler. |
+| `kernmd init <vault> [--demo] [--state-dir PATH] [--json]` | Kasa dışında durum dizini ile otomatik keşfedilen `config.yaml` dosyasını oluşturur (`--demo` örnek notlar açar) ve dizinler. |
 | `kernmd serve [--local] [--vault PATH] [--state-dir PATH] [--listen ADDR] [--config PATH] [--git-auto-sync DUR]` | İlk eşitlemeyi, dosya izleyiciyi, isteğe bağlı Git otomatik eşitlemeyi, Web UI, REST API ve `/mcp` uçlarını çalıştırır. |
 | `kernmd mcp [--vault PATH] [--state-dir PATH] [--config PATH]` | MCP sunucusunu stdio üzerinden `readwrite` yetkisiyle sunar. |
 | `kernmd search <query> [--mode hybrid\|text\|semantic\|title\|permalink] [--lines N] [--json]` | `--kind`, `--status`, `--project`, `--path-prefix`, `--tags`, `--since`, `--audience` süzgeçleriyle arama yapar. |
@@ -161,7 +169,7 @@ kernmd clients uninstall claude --vault /kasa/yolu --apply
 | `kernmd checkpoint create [--label TEXT] \| list [--json] \| restore <id>` | `refs/kernmd/checkpoints/` altında özel referanslı Git anlık noktalarını yönetir. |
 | `kernmd clients install\|uninstall <agy\|omp\|claude\|codex> [--vault PATH] [--apply] [--force] [--json]` | MCP, hook, skill paketi ve kasa kaydı kurulumunu planlar veya uygular. |
 | `kernmd clients status [agy\|omp\|claude\|codex] [--vault PATH] [--json]` | İstemci ayarı, skill'ler ve kayıt için `present`, `incomplete` veya `conflict` durumunu bildirir. |
-| `kernmd hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--client NAME] [--cwd PATH] [--json]` | Kapsamlı yaşam döngüsü hook'larını çalıştırır (stdin üzerinden JSON de okur). |
+| `kernmd hook <session-start\|pre-tool-use\|post-tool-use\|stop> [--client NAME] [--cwd PATH] [--vault PATH] [--json]` | Kapsamlı yaşam döngüsü hook'larını çalıştırır (stdin üzerinden JSON da okur). |
 | `kernmd receipts [--vault PATH] [--state-dir PATH] [--limit N] [--json]` | `<state-dir>/receipts/YYYY-MM.jsonl` dosyasındaki `Stop` kayıtlarını listeler. |
 | `kernmd benchmark <questions.json> [--mode hybrid\|text\|semantic] [--top-k 5] [--json]` | precision@K ölçümü yapar ve `forbidden_paths` gizlilik testlerini çalıştırır. |
 | `kernmd version` | Gömülü sürüm numarasını yazar. |
@@ -182,10 +190,11 @@ kernmd clients uninstall claude --vault /kasa/yolu --apply
 <details>
 <summary><strong>Yapılandırma (`config.yaml` ve `KERNMD_*` ortam değişkenleri)</strong></summary>
 
-Öncelik sırası: varsayılanlar, YAML (`--config`), ortam değişkenleri, CLI bayrakları.
+Yapılandırma dosyası arama sırası: açık `--config`, `KERNMD_CONFIG`, otomatik keşfedilen kasa `<state-dir>/config.yaml` dosyası (`--state-dir`, `--vault`, kasa içi çalışma dizini veya tek başlatılmış kasadan), genel `$XDG_CONFIG_HOME/kernmd/config.yaml` (`~/.config/kernmd/config.yaml`), varsayılanlar. Değer önceliği: varsayılanlar, YAML, `KERNMD_*` ortam değişkenleri, CLI bayrakları.
 
 | YAML anahtarı | Ortam değişkeni | Varsayılan | Notlar |
 |---|---|---|---|
+| *(CLI `--config`)* | `KERNMD_CONFIG` | Otomatik keşif | Açık YAML yapılandırma yolu (kasa keşfini geçersiz kılar) |
 | `vault_path` | `KERNMD_VAULT_PATH` | `""` | Markdown kasa klasörü |
 | `state_dir` | `KERNMD_STATE_DIR` | `~/.local/share/kernmd/<hash12>` | `vault_path` dışında olmalı |
 | `listen_addr` | `KERNMD_LISTEN_ADDR` | `:7474` (yerelde `127.0.0.1:7474`) | HTTP dinleme adresi |
