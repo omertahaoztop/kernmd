@@ -17,7 +17,7 @@
     "@codemirror/view": "^6.36.0",
     "dompurify": "^3.2.4",
     "lucide-react": "^1.88.0",
-    "marked": "^15.0.7",
+    "marked": "^18.4.0",
     "mermaid": "^12.4.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
