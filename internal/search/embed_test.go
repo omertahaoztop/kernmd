@@ -1236,37 +1236,133 @@ func blockingOllama(t *testing.T) (url string, arrived <-chan struct{}, release 
 }
 
 func TestEmbedPendingDiscardsGroupAfterLosingLease(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, db *index.DB)
+	}{
+		{
+			name: "other_active",
+			mutate: func(t *testing.T, db *index.DB) {
+				if err := db.SetMeta("embed_lease", "99999999999999:other-process"); err != nil {
+					t.Fatalf("SetMeta lease: %v", err)
+				}
+			},
+		},
+		{
+			name: "deleted",
+			mutate: func(t *testing.T, db *index.DB) {
+				if _, err := db.SQL().Exec(`DELETE FROM meta WHERE key = 'embed_lease'`); err != nil {
+					t.Fatalf("delete lease: %v", err)
+				}
+			},
+		},
+		{
+			name: "other_expired",
+			mutate: func(t *testing.T, db *index.DB) {
+				if err := db.SetMeta("embed_lease", "1:other-process"); err != nil {
+					t.Fatalf("SetMeta lease: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			url, arrived, release := blockingOllama(t)
+
+			_, db, syncer := setupTestVault(t, map[string]string{
+				"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+			})
+			if _, err := syncer.Sync(ctx); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			pending := countPendingChunks(t, db)
+			holder := newOllamaTestIndex(t, db, url)
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := holder.EmbedPending(ctx)
+				done <- err
+			}()
+			<-arrived
+			tc.mutate(t, db)
+			close(release)
+			if err := <-done; !errors.Is(err, search.ErrEmbedBusy) {
+				t.Fatalf("EmbedPending after losing lease = %v, want ErrEmbedBusy", err)
+			}
+			if n := countPendingChunks(t, db); n != pending {
+				t.Fatalf("pending after lost lease = %d, want %d (no vectors written)", n, pending)
+			}
+			if model, _ := db.GetMeta("embed_model"); model != "" {
+				t.Fatalf("embed_model = %q after lost lease, want untouched", model)
+			}
+		})
+	}
+}
+
+func TestEmbedPendingLoadsCommittedGroupsWhenCancelledDuringThrottle(t *testing.T) {
 	ctx := t.Context()
-	url, arrived, release := blockingOllama(t)
+
+	const providerLatency = 40 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(providerLatency)
+		writeOllamaVectors(w, r)
+	}))
+	defer srv.Close()
 
 	_, db, syncer := setupTestVault(t, map[string]string{
 		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+		"notes/b.md": "---\nid: b\ntitle: B\n---\n# B\n\nBeta body.\n",
 	})
 	if _, err := syncer.Sync(ctx); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-	pending := countPendingChunks(t, db)
-	holder := newOllamaTestIndex(t, db, url)
+	if total := countPendingChunks(t, db); total != 2 {
+		t.Fatalf("pending chunks = %d, want 2", total)
+	}
 
-	done := make(chan error, 1)
+	cfg := config.EmbeddingConfig{Provider: "ollama", BaseURL: srv.URL, Model: "mock", BatchSize: 1, Concurrency: 1, IsLocal: true, MaxBusyPercent: 5}
+	emb, err := search.NewEmbedder(cfg)
+	if err != nil {
+		t.Fatalf("NewEmbedder: %v", err)
+	}
+	vi, err := search.NewVectorIndex(db, emb, cfg)
+	if err != nil {
+		t.Fatalf("NewVectorIndex: %v", err)
+	}
+	if err := vi.Load(ctx); err != nil {
+		t.Fatalf("initial Load: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		embedded int
+		err      error
+	}
+	done := make(chan result, 1)
 	go func() {
-		_, _, err := holder.EmbedPending(ctx)
-		done <- err
+		embedded, _, err := vi.EmbedPending(runCtx)
+		done <- result{embedded: embedded, err: err}
 	}()
-	<-arrived
-	// The holder stalled past its TTL and another process (e.g. a reindex with a new model) took over.
-	if err := db.SetMeta("embed_lease", "99999999999999:other-process"); err != nil {
-		t.Fatalf("SetMeta lease: %v", err)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for countPendingChunks(t, db) > 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("first group did not commit in time")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	close(release)
-	if err := <-done; !errors.Is(err, search.ErrEmbedBusy) {
-		t.Fatalf("EmbedPending after losing lease = %v, want ErrEmbedBusy", err)
+	cancel()
+
+	res := <-done
+	if res.embedded != 1 || !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("EmbedPending = (%d, %v), want (1, context.Canceled)", res.embedded, res.err)
 	}
-	if n := countPendingChunks(t, db); n != pending {
-		t.Fatalf("pending after lost lease = %d, want %d (no vectors written)", n, pending)
-	}
-	if model, _ := db.GetMeta("embed_model"); model != "" {
-		t.Fatalf("embed_model = %q after lost lease, want untouched", model)
+	if hits := vi.Search(ctx, []float32{1, 0}, 10); len(hits) != 1 {
+		t.Fatalf("Search hits after throttle cancel = %d, want 1", len(hits))
 	}
 }
 

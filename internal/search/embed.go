@@ -251,6 +251,7 @@ type VectorIndex struct {
 	cfg      config.EmbeddingConfig
 	// leaseOwner identifies this VectorIndex in the cross-process embedding lease.
 	leaseOwner string
+	leaseTTL   time.Duration
 
 	writeMu sync.Mutex
 
@@ -278,6 +279,7 @@ func NewVectorIndex(db *index.DB, embedder Embedder, cfg config.EmbeddingConfig)
 		embedder:   embedder,
 		cfg:        cfg,
 		leaseOwner: rand.Text(),
+		leaseTTL:   embedLeaseTTL,
 	}, nil
 }
 
@@ -577,14 +579,18 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 	groupSize := max(1, v.cfg.BatchSize) * max(1, v.cfg.Concurrency)
 	var lastGroup time.Duration
 	for start := 0; start < len(pending); start += groupSize {
-		if err := v.throttle(ctx, lastGroup); err != nil {
-			return embedded, skippedPrivate, err
+		err := v.throttle(ctx, lastGroup)
+		if err == nil {
+			group := pending[start:min(start+groupSize, len(pending))]
+			groupStart := time.Now()
+			var stored, dims int
+			stored, dims, err = v.embedAndStoreGroup(ctx, group, expectedDims)
+			lastGroup = time.Since(groupStart)
+			embedded += stored
+			if err == nil {
+				expectedDims = dims
+			}
 		}
-		group := pending[start:min(start+groupSize, len(pending))]
-		groupStart := time.Now()
-		stored, dims, err := v.embedAndStoreGroup(ctx, group, expectedDims)
-		lastGroup = time.Since(groupStart)
-		embedded += stored
 		if err != nil {
 			if embedded > 0 {
 				if loadErr := v.Load(context.WithoutCancel(ctx)); loadErr != nil {
@@ -593,7 +599,6 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 			}
 			return embedded, skippedPrivate, err
 		}
-		expectedDims = dims
 	}
 
 	if err := v.Load(ctx); err != nil {
@@ -613,15 +618,29 @@ func (v *VectorIndex) throttle(ctx context.Context, busy time.Duration) error {
 	if busy <= 0 || p <= 0 || p >= 100 {
 		return nil
 	}
-	pause := busy * time.Duration(100-p) / time.Duration(p)
-	timer := time.NewTimer(pause)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+	remaining := busy * time.Duration(100-p) / time.Duration(p)
+	step := max(time.Millisecond, v.effectiveLeaseTTL()/2)
+	for remaining > 0 {
+		wait := min(remaining, step)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		remaining -= wait
+		if remaining > 0 {
+			owner, err := v.extendEmbedLease(ctx, v.db.SQL())
+			if err != nil {
+				return err
+			}
+			if !owner {
+				return ErrEmbedBusy
+			}
+		}
 	}
+	return nil
 }
 
 // embedAndStoreGroup embeds group with the configured batch size and concurrency and commits the
@@ -718,9 +737,8 @@ func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChu
 		}
 	}()
 
-	// Renew before writing: if the lease expired and another process took over (possibly with a
-	// different model), roll back instead of overwriting its vectors and metadata.
-	owner, err := v.renewEmbedLease(ctx, tx)
+	// Fail closed if the lease was released or taken over while embedding this group.
+	owner, err := v.extendEmbedLease(ctx, tx)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -765,11 +783,18 @@ type sqlExecer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+func (v *VectorIndex) effectiveLeaseTTL() time.Duration {
+	if v.leaseTTL > 0 {
+		return v.leaseTTL
+	}
+	return embedLeaseTTL
+}
+
 // renewEmbedLease takes or extends the embedding lease when it is free, expired, or already ours.
 // It reports whether this VectorIndex holds the lease afterwards.
 func (v *VectorIndex) renewEmbedLease(ctx context.Context, exec sqlExecer) (bool, error) {
 	now := time.Now()
-	value := strconv.FormatInt(now.Add(embedLeaseTTL).UnixMilli(), 10) + ":" + v.leaseOwner
+	value := strconv.FormatInt(now.Add(v.effectiveLeaseTTL()).UnixMilli(), 10) + ":" + v.leaseOwner
 	res, err := exec.ExecContext(ctx, `
 		INSERT INTO meta(key, value) VALUES(?1, ?2)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -782,6 +807,23 @@ func (v *VectorIndex) renewEmbedLease(ctx context.Context, exec sqlExecer) (bool
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("acquire embed lease: %w", err)
+	}
+	return n > 0, nil
+}
+
+// extendEmbedLease extends an already-held lease without re-acquiring a released or expired one.
+func (v *VectorIndex) extendEmbedLease(ctx context.Context, exec sqlExecer) (bool, error) {
+	value := strconv.FormatInt(time.Now().Add(v.effectiveLeaseTTL()).UnixMilli(), 10) + ":" + v.leaseOwner
+	res, err := exec.ExecContext(ctx, `
+		UPDATE meta SET value = ?1
+		WHERE key = ?2 AND substr(value, instr(value, ':') + 1) = ?3
+	`, value, metaEmbedLease, v.leaseOwner)
+	if err != nil {
+		return false, fmt.Errorf("extend embed lease: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("extend embed lease: %w", err)
 	}
 	return n > 0, nil
 }
