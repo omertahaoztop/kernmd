@@ -643,7 +643,7 @@ func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChu
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sem := make(chan struct{}, max(1, v.cfg.Concurrency))
+	// A group holds at most Concurrency batches, so every batch runs in parallel.
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
@@ -652,13 +652,6 @@ func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChu
 
 	for bi, batch := range batches {
 		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-batchCtx.Done():
-				return
-			}
-			defer func() { <-sem }()
-
 			texts := make([]string, len(batch))
 			for i, c := range batch {
 				texts[i] = c.text
@@ -725,6 +718,16 @@ func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChu
 		}
 	}()
 
+	// Renew before writing: if the lease expired and another process took over (possibly with a
+	// different model), roll back instead of overwriting its vectors and metadata.
+	owner, err := v.renewEmbedLease(ctx, tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !owner {
+		return 0, 0, ErrEmbedBusy
+	}
+
 	stmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET embedding = ? WHERE id = ?`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("prepare chunk update: %w", err)
@@ -750,20 +753,11 @@ func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChu
 	if err := setMetaTx(ctx, tx, metaEmbedDims, strconv.Itoa(actualDims)); err != nil {
 		return 0, 0, err
 	}
-	stillOwner, err := v.renewEmbedLease(ctx, tx)
-	if err != nil {
-		return 0, 0, err
-	}
 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, fmt.Errorf("commit embed tx: %w", err)
 	}
 	committed = true
-
-	if !stillOwner {
-		// The lease expired and another process took over; the stored vectors are valid, stop here.
-		return stored, actualDims, ErrEmbedBusy
-	}
 	return stored, actualDims, nil
 }
 
@@ -823,6 +817,15 @@ func (v *VectorIndex) ReindexAll(ctx context.Context) error {
 		}
 	}()
 
+	// Never clear vectors while another process is embedding; it would write them straight back.
+	acquired, err := v.renewEmbedLease(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return ErrEmbedBusy
+	}
+
 	if _, err := tx.ExecContext(ctx, `UPDATE chunks SET embedding = NULL`); err != nil {
 		return fmt.Errorf("clear chunk embeddings: %w", err)
 	}
@@ -833,6 +836,7 @@ func (v *VectorIndex) ReindexAll(ctx context.Context) error {
 		return fmt.Errorf("commit reindex clear tx: %w", err)
 	}
 	committed = true
+	defer v.releaseEmbedLease(context.WithoutCancel(ctx))
 
 	v.mu.Lock()
 	v.vectors = nil

@@ -1217,3 +1217,102 @@ func TestEmbedPendingMaxBusyPercentPausesBetweenGroups(t *testing.T) {
 		t.Fatalf("EmbedPending took %v, want >= %v with max_busy_percent=50", time.Since(start), minElapsed)
 	}
 }
+
+// blockingOllama blocks the first embed request until release is closed and signals arrival.
+func blockingOllama(t *testing.T) (url string, arrived <-chan struct{}, release chan struct{}) {
+	t.Helper()
+	arr := make(chan struct{})
+	rel := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() {
+			close(arr)
+			<-rel
+		})
+		writeOllamaVectors(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, arr, rel
+}
+
+func TestEmbedPendingDiscardsGroupAfterLosingLease(t *testing.T) {
+	ctx := t.Context()
+	url, arrived, release := blockingOllama(t)
+
+	_, db, syncer := setupTestVault(t, map[string]string{
+		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+	})
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	pending := countPendingChunks(t, db)
+	holder := newOllamaTestIndex(t, db, url)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := holder.EmbedPending(ctx)
+		done <- err
+	}()
+	<-arrived
+	// The holder stalled past its TTL and another process (e.g. a reindex with a new model) took over.
+	if err := db.SetMeta("embed_lease", "99999999999999:other-process"); err != nil {
+		t.Fatalf("SetMeta lease: %v", err)
+	}
+	close(release)
+	if err := <-done; !errors.Is(err, search.ErrEmbedBusy) {
+		t.Fatalf("EmbedPending after losing lease = %v, want ErrEmbedBusy", err)
+	}
+	if n := countPendingChunks(t, db); n != pending {
+		t.Fatalf("pending after lost lease = %d, want %d (no vectors written)", n, pending)
+	}
+	if model, _ := db.GetMeta("embed_model"); model != "" {
+		t.Fatalf("embed_model = %q after lost lease, want untouched", model)
+	}
+}
+
+func TestReindexAllRefusesWhileAnotherProcessEmbeds(t *testing.T) {
+	ctx := t.Context()
+	url, arrived, release := blockingOllama(t)
+
+	store, db, syncer := setupTestVault(t, map[string]string{
+		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+	})
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	other := newOllamaTestIndex(t, db, url)
+	close(release) // first request passes immediately for the initial embed
+	if _, _, err := other.EmbedPending(ctx); err != nil {
+		t.Fatalf("initial EmbedPending: %v", err)
+	}
+	<-arrived
+
+	if _, err := store.Write("notes/b.md", "---\nid: b\ntitle: B\n---\n# B\n\nBeta body.\n", ""); err != nil {
+		t.Fatalf("Write b.md: %v", err)
+	}
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync b.md: %v", err)
+	}
+	var embeddedBefore int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL`).Scan(&embeddedBefore); err != nil {
+		t.Fatalf("count embedded: %v", err)
+	}
+
+	// Simulate another live process holding the lease.
+	if err := db.SetMeta("embed_lease", "99999999999999:holder-process"); err != nil {
+		t.Fatalf("SetMeta lease: %v", err)
+	}
+	if err := other.ReindexAll(ctx); !errors.Is(err, search.ErrEmbedBusy) {
+		t.Fatalf("ReindexAll while lease held = %v, want ErrEmbedBusy", err)
+	}
+	var embeddedAfter int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL`).Scan(&embeddedAfter); err != nil {
+		t.Fatalf("count embedded: %v", err)
+	}
+	if embeddedAfter != embeddedBefore || embeddedBefore == 0 {
+		t.Fatalf("embedded chunks %d --> %d after refused ReindexAll, want unchanged and > 0", embeddedBefore, embeddedAfter)
+	}
+	if model, _ := db.GetMeta("embed_model"); model == "" {
+		t.Fatal("embed_model cleared by refused ReindexAll")
+	}
+}
