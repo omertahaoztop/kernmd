@@ -35,6 +35,7 @@ import (
 
 const (
 	embedDebounceDelay  = 500 * time.Millisecond
+	embedBusyRetryDelay = time.Minute
 	httpShutdownTimeout = 5 * time.Second
 )
 
@@ -1097,7 +1098,13 @@ func (d *embedDebouncer) loop() {
 			}
 		}
 
-		if _, _, err := d.vec.EmbedPending(d.ctx); err != nil && d.ctx.Err() == nil {
+		_, _, err := d.vec.EmbedPending(d.ctx)
+		switch {
+		case err == nil || d.ctx.Err() != nil:
+		case errors.Is(err, search.ErrEmbedBusy):
+			// Another process (e.g. kernmd serve) owns the backlog; check again later so nothing stays pending.
+			time.AfterFunc(embedBusyRetryDelay, d.Trigger)
+		default:
 			slog.Warn("background embedding failed", "error", err)
 		}
 	}

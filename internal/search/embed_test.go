@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/omertahaoztop/kernmd/internal/config"
+	"github.com/omertahaoztop/kernmd/internal/index"
 	"github.com/omertahaoztop/kernmd/internal/search"
 )
 
@@ -1037,4 +1039,146 @@ func encodeFloat32Blob(v []float32) []byte {
 		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(f))
 	}
 	return buf
+}
+
+func newOllamaTestIndex(t *testing.T, db *index.DB, url string) *search.VectorIndex {
+	t.Helper()
+	cfg := config.EmbeddingConfig{Provider: "ollama", BaseURL: url, Model: "mock", BatchSize: 1, Concurrency: 1, IsLocal: true}
+	emb, err := search.NewEmbedder(cfg)
+	if err != nil {
+		t.Fatalf("NewEmbedder: %v", err)
+	}
+	vi, err := search.NewVectorIndex(db, emb, cfg)
+	if err != nil {
+		t.Fatalf("NewVectorIndex: %v", err)
+	}
+	return vi
+}
+
+func writeOllamaVectors(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var req ollamaEmbedReq
+	_ = json.Unmarshal(body, &req)
+	embs := make([][]float32, len(req.Input))
+	for i := range req.Input {
+		embs[i] = []float32{1, 0}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.MarshalWrite(w, ollamaEmbedResp{Embeddings: embs})
+}
+
+func countPendingChunks(t *testing.T, db *index.DB) int {
+	t.Helper()
+	var n int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM chunks WHERE embedding IS NULL`).Scan(&n); err != nil {
+		t.Fatalf("count pending: %v", err)
+	}
+	return n
+}
+
+func TestEmbedPendingKeepsProgressWhenALaterBatchFails(t *testing.T) {
+	ctx := t.Context()
+
+	var mu sync.Mutex
+	requests, failOn := 0, 2
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		fail := requests == failOn
+		mu.Unlock()
+		if fail {
+			http.Error(w, "runner crashed", http.StatusInternalServerError)
+			return
+		}
+		writeOllamaVectors(w, r)
+	}))
+	defer srv.Close()
+
+	_, db, syncer := setupTestVault(t, map[string]string{
+		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+		"notes/b.md": "---\nid: b\ntitle: B\n---\n# B\n\nBeta body.\n",
+		"notes/c.md": "---\nid: c\ntitle: C\n---\n# C\n\nGamma body.\n",
+	})
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	total := countPendingChunks(t, db)
+	if total < 3 {
+		t.Fatalf("pending chunks = %d, want >= 3", total)
+	}
+
+	vi := newOllamaTestIndex(t, db, srv.URL)
+	embedded, _, err := vi.EmbedPending(ctx)
+	if err == nil {
+		t.Fatal("EmbedPending succeeded despite a failing batch, want error")
+	}
+	if embedded != 1 || countPendingChunks(t, db) != total-1 {
+		t.Fatalf("after failure: embedded = %d, pending = %d; want 1 committed, %d pending", embedded, countPendingChunks(t, db), total-1)
+	}
+
+	embedded, _, err = vi.EmbedPending(ctx)
+	if err != nil || embedded != total-1 {
+		t.Fatalf("resumed EmbedPending = (%d, %v), want (%d, nil)", embedded, err, total-1)
+	}
+	if n := countPendingChunks(t, db); n != 0 {
+		t.Fatalf("pending after resume = %d, want 0", n)
+	}
+}
+
+func TestEmbedPendingLeaseAllowsOneEmbedderPerIndex(t *testing.T) {
+	ctx := t.Context()
+
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() {
+			close(arrived)
+			<-release
+		})
+		writeOllamaVectors(w, r)
+	}))
+	defer srv.Close()
+
+	store, db, syncer := setupTestVault(t, map[string]string{
+		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+	})
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	holder := newOllamaTestIndex(t, db, srv.URL)
+	other := newOllamaTestIndex(t, db, srv.URL)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := holder.EmbedPending(ctx)
+		done <- err
+	}()
+	<-arrived
+	if _, _, err := other.EmbedPending(ctx); !errors.Is(err, search.ErrEmbedBusy) {
+		close(release)
+		t.Fatalf("second EmbedPending while lease held = %v, want ErrEmbedBusy", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("lease holder EmbedPending: %v", err)
+	}
+
+	// A lease left behind by a crashed process is taken over once it expires.
+	if _, err := store.Write("notes/b.md", "---\nid: b\ntitle: B\n---\n# B\n\nBeta body.\n", ""); err != nil {
+		t.Fatalf("Write b.md: %v", err)
+	}
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync b.md: %v", err)
+	}
+	if err := db.SetMeta("embed_lease", "1:crashed-process"); err != nil {
+		t.Fatalf("SetMeta lease: %v", err)
+	}
+	if embedded, _, err := other.EmbedPending(ctx); err != nil || embedded == 0 {
+		t.Fatalf("EmbedPending after expired lease = (%d, %v), want (>0, nil)", embedded, err)
+	}
+	if n := countPendingChunks(t, db); n != 0 {
+		t.Fatalf("pending after takeover = %d, want 0", n)
+	}
 }
