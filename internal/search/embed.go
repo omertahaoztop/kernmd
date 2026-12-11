@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json/v2"
@@ -26,6 +27,9 @@ const (
 	metaEmbedProvider = "embed_provider"
 	metaEmbedModel    = "embed_model"
 	metaEmbedDims     = "embed_dims"
+	// metaEmbedLease holds "<unix-millis-expiry>:<owner>" for the process currently embedding pending chunks.
+	metaEmbedLease = "embed_lease"
+	embedLeaseTTL  = 5 * time.Minute
 
 	defaultOpenAIBaseURL    = "https://api.openai.com/v1"
 	defaultOllamaBaseURL    = "http://127.0.0.1:11434"
@@ -34,6 +38,9 @@ const (
 	defaultHTTPTimeout      = 60 * time.Second
 	maxErrorBodyBytes       = 4096
 )
+
+// ErrEmbedBusy is returned by EmbedPending when another process sharing the index holds the embedding lease.
+var ErrEmbedBusy = errors.New("another kernmd process is embedding pending chunks")
 
 type Embedder interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
@@ -242,6 +249,9 @@ type VectorIndex struct {
 	db       *index.DB
 	embedder Embedder
 	cfg      config.EmbeddingConfig
+	// leaseOwner identifies this VectorIndex in the cross-process embedding lease.
+	leaseOwner string
+	leaseTTL   time.Duration
 
 	writeMu sync.Mutex
 
@@ -265,9 +275,11 @@ func NewVectorIndex(db *index.DB, embedder Embedder, cfg config.EmbeddingConfig)
 		cfg.Concurrency = defaultEmbedConcurrency
 	}
 	return &VectorIndex{
-		db:       db,
-		embedder: embedder,
-		cfg:      cfg,
+		db:         db,
+		embedder:   embedder,
+		cfg:        cfg,
+		leaseOwner: rand.Text(),
+		leaseTTL:   embedLeaseTTL,
 	}, nil
 }
 
@@ -479,10 +491,29 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 		return 0, 0, err
 	}
 
-	type pendingChunk struct {
-		id   int64
-		text string
+	var hasPending bool
+	if err := v.db.SQL().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunks WHERE embedding IS NULL)`).Scan(&hasPending); err != nil {
+		return 0, 0, fmt.Errorf("check pending chunks: %w", err)
 	}
+	if !hasPending {
+		if v.isLoaded() {
+			// Refresh in-memory vectors so deleted notes or private transitions evict stale entries.
+			if err := v.Load(ctx); err != nil {
+				return 0, 0, err
+			}
+		}
+		return 0, 0, nil
+	}
+
+	// Only one process sharing this index embeds at a time; others would repeat the same provider calls.
+	acquired, err := v.renewEmbedLease(ctx, v.db.SQL())
+	if err != nil {
+		return 0, 0, err
+	}
+	if !acquired {
+		return 0, 0, ErrEmbedBusy
+	}
+	defer v.releaseEmbedLease(context.WithoutCancel(ctx))
 
 	rows, err := v.db.SQL().QueryContext(ctx, `
 		SELECT c.id, c.raw_text, c.embed_text, n.visibility
@@ -535,11 +566,91 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 		return 0, skippedPrivate, nil
 	}
 
+	expectedDims := metaDims
+	if expectedDims == 0 {
+		expectedDims = existingBlobDims
+	}
+	if expectedDims == 0 && v.cfg.Dimensions > 0 {
+		expectedDims = v.cfg.Dimensions
+	}
+
+	// Commit after every group of concurrent batches so progress survives interruption
+	// and a failing batch only loses its own group.
+	groupSize := max(1, v.cfg.BatchSize) * max(1, v.cfg.Concurrency)
+	var lastGroup time.Duration
+	for start := 0; start < len(pending); start += groupSize {
+		err := v.throttle(ctx, lastGroup)
+		if err == nil {
+			group := pending[start:min(start+groupSize, len(pending))]
+			groupStart := time.Now()
+			var stored, dims int
+			stored, dims, err = v.embedAndStoreGroup(ctx, group, expectedDims)
+			lastGroup = time.Since(groupStart)
+			embedded += stored
+			if err == nil {
+				expectedDims = dims
+			}
+		}
+		if err != nil {
+			if embedded > 0 {
+				if loadErr := v.Load(context.WithoutCancel(ctx)); loadErr != nil {
+					err = errors.Join(err, loadErr)
+				}
+			}
+			return embedded, skippedPrivate, err
+		}
+	}
+
+	if err := v.Load(ctx); err != nil {
+		return embedded, skippedPrivate, err
+	}
+	return embedded, skippedPrivate, nil
+}
+
+type pendingChunk struct {
+	id   int64
+	text string
+}
+
+// throttle pauses after a group that took busy so embedding uses at most MaxBusyPercent of wall time.
+func (v *VectorIndex) throttle(ctx context.Context, busy time.Duration) error {
+	p := v.cfg.MaxBusyPercent
+	if busy <= 0 || p <= 0 || p >= 100 {
+		return nil
+	}
+	remaining := busy * time.Duration(100-p) / time.Duration(p)
+	step := max(time.Millisecond, v.effectiveLeaseTTL()/2)
+	for remaining > 0 {
+		wait := min(remaining, step)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		remaining -= wait
+		if remaining > 0 {
+			owner, err := v.extendEmbedLease(ctx, v.db.SQL())
+			if err != nil {
+				return err
+			}
+			if !owner {
+				return ErrEmbedBusy
+			}
+		}
+	}
+	return nil
+}
+
+// embedAndStoreGroup embeds group with the configured batch size and concurrency and commits the
+// vectors in one transaction. It returns the number of stored chunks and the vector dimension.
+func (v *VectorIndex) embedAndStoreGroup(ctx context.Context, group []pendingChunk, expectedDims int) (stored int, dims int, err error) {
 	batchSize := max(1, v.cfg.BatchSize)
 	var batches [][]pendingChunk
-	for i := 0; i < len(pending); i += batchSize {
-		end := min(i+batchSize, len(pending))
-		batches = append(batches, pending[i:end])
+	for i := 0; i < len(group); i += batchSize {
+		end := min(i+batchSize, len(group))
+		batches = append(batches, group[i:end])
 	}
 
 	type batchResult struct {
@@ -551,7 +662,7 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sem := make(chan struct{}, max(1, v.cfg.Concurrency))
+	// A group holds at most Concurrency batches, so every batch runs in parallel.
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
@@ -560,13 +671,6 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 
 	for bi, batch := range batches {
 		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-batchCtx.Done():
-				return
-			}
-			defer func() { <-sem }()
-
 			texts := make([]string, len(batch))
 			for i, c := range batch {
 				texts[i] = c.text
@@ -596,43 +700,35 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 	wg.Wait()
 
 	if firstErr != nil {
-		return 0, skippedPrivate, firstErr
+		return 0, 0, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, skippedPrivate, err
-	}
-
-	expectedDims := metaDims
-	if expectedDims == 0 {
-		expectedDims = existingBlobDims
-	}
-	if expectedDims == 0 && v.cfg.Dimensions > 0 {
-		expectedDims = v.cfg.Dimensions
+		return 0, 0, err
 	}
 
 	actualDims := 0
 	for _, res := range results {
 		for _, vec := range res.vecs {
 			if len(vec) == 0 {
-				return 0, skippedPrivate, errors.New("embedder returned empty vector")
+				return 0, 0, errors.New("embedder returned empty vector")
 			}
 			if actualDims == 0 {
 				actualDims = len(vec)
 			} else if len(vec) != actualDims {
-				return 0, skippedPrivate, fmt.Errorf("inconsistent vector dimensions in batch: got %d and %d", actualDims, len(vec))
+				return 0, 0, fmt.Errorf("inconsistent vector dimensions in batch: got %d and %d", actualDims, len(vec))
 			}
 			if expectedDims > 0 && len(vec) != expectedDims {
 				v.mu.Lock()
 				v.observedDims = len(vec)
 				v.mu.Unlock()
-				return 0, skippedPrivate, fmt.Errorf("embedding dimension mismatch: expected %d, embedder returned %d", expectedDims, len(vec))
+				return 0, 0, fmt.Errorf("embedding dimension mismatch: expected %d, embedder returned %d", expectedDims, len(vec))
 			}
 		}
 	}
 
 	tx, err := v.db.SQL().BeginTx(ctx, nil)
 	if err != nil {
-		return 0, skippedPrivate, fmt.Errorf("begin embed tx: %w", err)
+		return 0, 0, fmt.Errorf("begin embed tx: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -641,9 +737,18 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 		}
 	}()
 
+	// Fail closed if the lease was released or taken over while embedding this group.
+	owner, err := v.extendEmbedLease(ctx, tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !owner {
+		return 0, 0, ErrEmbedBusy
+	}
+
 	stmt, err := tx.PrepareContext(ctx, `UPDATE chunks SET embedding = ? WHERE id = ?`)
 	if err != nil {
-		return 0, skippedPrivate, fmt.Errorf("prepare chunk update: %w", err)
+		return 0, 0, fmt.Errorf("prepare chunk update: %w", err)
 	}
 	defer stmt.Close()
 
@@ -651,31 +756,82 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 		for i, ch := range res.chunks {
 			blob := encodeVector(normalizeVec(res.vecs[i]))
 			if _, err := stmt.ExecContext(ctx, blob, ch.id); err != nil {
-				return 0, skippedPrivate, fmt.Errorf("store embedding for chunk %d: %w", ch.id, err)
+				return 0, 0, fmt.Errorf("store embedding for chunk %d: %w", ch.id, err)
 			}
-			embedded++
+			stored++
 		}
 	}
 
 	if err := setMetaTx(ctx, tx, metaEmbedProvider, v.embedder.Provider()); err != nil {
-		return 0, skippedPrivate, err
+		return 0, 0, err
 	}
 	if err := setMetaTx(ctx, tx, metaEmbedModel, v.embedder.Model()); err != nil {
-		return 0, skippedPrivate, err
+		return 0, 0, err
 	}
 	if err := setMetaTx(ctx, tx, metaEmbedDims, strconv.Itoa(actualDims)); err != nil {
-		return 0, skippedPrivate, err
+		return 0, 0, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, skippedPrivate, fmt.Errorf("commit embed tx: %w", err)
+		return 0, 0, fmt.Errorf("commit embed tx: %w", err)
 	}
 	committed = true
+	return stored, actualDims, nil
+}
 
-	if err := v.Load(ctx); err != nil {
-		return embedded, skippedPrivate, err
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (v *VectorIndex) effectiveLeaseTTL() time.Duration {
+	if v.leaseTTL > 0 {
+		return v.leaseTTL
 	}
-	return embedded, skippedPrivate, nil
+	return embedLeaseTTL
+}
+
+// renewEmbedLease takes or extends the embedding lease when it is free, expired, or already ours.
+// It reports whether this VectorIndex holds the lease afterwards.
+func (v *VectorIndex) renewEmbedLease(ctx context.Context, exec sqlExecer) (bool, error) {
+	now := time.Now()
+	value := strconv.FormatInt(now.Add(v.effectiveLeaseTTL()).UnixMilli(), 10) + ":" + v.leaseOwner
+	res, err := exec.ExecContext(ctx, `
+		INSERT INTO meta(key, value) VALUES(?1, ?2)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+		WHERE CAST(substr(meta.value, 1, instr(meta.value, ':') - 1) AS INTEGER) < ?3
+		   OR substr(meta.value, instr(meta.value, ':') + 1) = ?4
+	`, metaEmbedLease, value, now.UnixMilli(), v.leaseOwner)
+	if err != nil {
+		return false, fmt.Errorf("acquire embed lease: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("acquire embed lease: %w", err)
+	}
+	return n > 0, nil
+}
+
+// extendEmbedLease extends an already-held lease without re-acquiring a released or expired one.
+func (v *VectorIndex) extendEmbedLease(ctx context.Context, exec sqlExecer) (bool, error) {
+	value := strconv.FormatInt(time.Now().Add(v.effectiveLeaseTTL()).UnixMilli(), 10) + ":" + v.leaseOwner
+	res, err := exec.ExecContext(ctx, `
+		UPDATE meta SET value = ?1
+		WHERE key = ?2 AND substr(value, instr(value, ':') + 1) = ?3
+	`, value, metaEmbedLease, v.leaseOwner)
+	if err != nil {
+		return false, fmt.Errorf("extend embed lease: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("extend embed lease: %w", err)
+	}
+	return n > 0, nil
+}
+
+func (v *VectorIndex) releaseEmbedLease(ctx context.Context) {
+	_, _ = v.db.SQL().ExecContext(ctx,
+		`DELETE FROM meta WHERE key = ? AND substr(value, instr(value, ':') + 1) = ?`,
+		metaEmbedLease, v.leaseOwner)
 }
 
 func (v *VectorIndex) ReindexAll(ctx context.Context) error {
@@ -703,6 +859,15 @@ func (v *VectorIndex) ReindexAll(ctx context.Context) error {
 		}
 	}()
 
+	// Never clear vectors while another process is embedding; it would write them straight back.
+	acquired, err := v.renewEmbedLease(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return ErrEmbedBusy
+	}
+
 	if _, err := tx.ExecContext(ctx, `UPDATE chunks SET embedding = NULL`); err != nil {
 		return fmt.Errorf("clear chunk embeddings: %w", err)
 	}
@@ -713,6 +878,7 @@ func (v *VectorIndex) ReindexAll(ctx context.Context) error {
 		return fmt.Errorf("commit reindex clear tx: %w", err)
 	}
 	committed = true
+	defer v.releaseEmbedLease(context.WithoutCancel(ctx))
 
 	v.mu.Lock()
 	v.vectors = nil

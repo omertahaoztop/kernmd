@@ -35,6 +35,7 @@ import (
 
 const (
 	embedDebounceDelay  = 500 * time.Millisecond
+	embedBusyRetryDelay = time.Minute
 	httpShutdownTimeout = 5 * time.Second
 )
 
@@ -328,7 +329,7 @@ func runServeWithReady(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	defer func() { _ = env.Close() }()
 
-	debouncer := newEmbedDebouncer(ctx, env.vec, embedDebounceDelay)
+	debouncer := newEmbedDebouncer(ctx, env.vec, embedDebounceDelay, embedBusyRetryDelay)
 	defer debouncer.Close()
 
 	// Embedding runs asynchronously in background so writes never fail or block if the provider is offline.
@@ -496,7 +497,7 @@ func runMCPWithTransport(ctx context.Context, args []string, stderr io.Writer, t
 	}
 	defer func() { _ = env.Close() }()
 
-	debouncer := newEmbedDebouncer(ctx, env.vec, embedDebounceDelay)
+	debouncer := newEmbedDebouncer(ctx, env.vec, embedDebounceDelay, embedBusyRetryDelay)
 	defer debouncer.Close()
 
 	env.syncer.OnPostSync(func(context.Context) error {
@@ -1026,22 +1027,24 @@ func openRuntimeEnv(ctx context.Context, cfg config.Config, loadVec bool) (*runt
 }
 
 type embedDebouncer struct {
-	vec       *search.VectorIndex
-	delay     time.Duration
-	ctx       context.Context
-	cancel    context.CancelFunc
-	triggerCh chan struct{}
-	wg        sync.WaitGroup
+	vec        *search.VectorIndex
+	delay      time.Duration
+	retryDelay time.Duration
+	ctx        context.Context
+	cancel     context.CancelFunc
+	triggerCh  chan struct{}
+	wg         sync.WaitGroup
 }
 
-func newEmbedDebouncer(parent context.Context, vec *search.VectorIndex, delay time.Duration) *embedDebouncer {
+func newEmbedDebouncer(parent context.Context, vec *search.VectorIndex, delay, retryDelay time.Duration) *embedDebouncer {
 	ctx, cancel := context.WithCancel(parent)
 	d := &embedDebouncer{
-		vec:       vec,
-		delay:     delay,
-		ctx:       ctx,
-		cancel:    cancel,
-		triggerCh: make(chan struct{}, 1),
+		vec:        vec,
+		delay:      delay,
+		retryDelay: retryDelay,
+		ctx:        ctx,
+		cancel:     cancel,
+		triggerCh:  make(chan struct{}, 1),
 	}
 	if vec != nil && vec.Embedder() != nil {
 		d.wg.Add(1)
@@ -1070,11 +1073,17 @@ func (d *embedDebouncer) Close() {
 
 func (d *embedDebouncer) loop() {
 	defer d.wg.Done()
+	// A single retry timer re-runs EmbedPending while another process holds the embedding lease.
+	retry := time.NewTimer(0)
+	retry.Stop()
+	defer retry.Stop()
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
 		case <-d.triggerCh:
+			retry.Stop()
+		case <-retry.C:
 		}
 
 		timer := time.NewTimer(d.delay)
@@ -1097,7 +1106,13 @@ func (d *embedDebouncer) loop() {
 			}
 		}
 
-		if _, _, err := d.vec.EmbedPending(d.ctx); err != nil && d.ctx.Err() == nil {
+		_, _, err := d.vec.EmbedPending(d.ctx)
+		switch {
+		case err == nil || d.ctx.Err() != nil:
+		case errors.Is(err, search.ErrEmbedBusy):
+			// Another process (e.g. kernmd serve) owns the backlog; check again later so nothing stays pending.
+			retry.Reset(d.retryDelay)
+		default:
 			slog.Warn("background embedding failed", "error", err)
 		}
 	}
