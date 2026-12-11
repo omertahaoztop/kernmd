@@ -82,6 +82,9 @@ type EmbeddingConfig struct {
 	BatchSize   int    `yaml:"batch_size"`
 	Concurrency int    `yaml:"concurrency"`
 	IsLocal     bool   `yaml:"is_local"`
+	// MaxBusyPercent caps the share of wall time spent embedding pending chunks by pausing
+	// between groups (e.g. 70 keeps a local GPU ~30% idle). 0 or >= 100 disables throttling.
+	MaxBusyPercent int `yaml:"max_busy_percent"`
 }
 
 type Overrides struct {
@@ -365,6 +368,13 @@ func applyEnv(cfg *Config) (envTracking, error) {
 			return tracked, fmt.Errorf("invalid KERNMD_EMBED_CONCURRENCY %q: %w", v, err)
 		}
 		cfg.Embedding.Concurrency = n
+	}
+	if v, ok := os.LookupEnv("KERNMD_EMBED_MAX_BUSY_PERCENT"); ok {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return tracked, fmt.Errorf("invalid KERNMD_EMBED_MAX_BUSY_PERCENT %q: %w", v, err)
+		}
+		cfg.Embedding.MaxBusyPercent = n
 	}
 	if v, ok := os.LookupEnv("KERNMD_EMBED_IS_LOCAL"); ok {
 		b, err := strconv.ParseBool(v)

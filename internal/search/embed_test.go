@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/omertahaoztop/kernmd/internal/config"
 	"github.com/omertahaoztop/kernmd/internal/index"
@@ -1180,5 +1181,39 @@ func TestEmbedPendingLeaseAllowsOneEmbedderPerIndex(t *testing.T) {
 	}
 	if n := countPendingChunks(t, db); n != 0 {
 		t.Fatalf("pending after takeover = %d, want 0", n)
+	}
+}
+
+func TestEmbedPendingMaxBusyPercentPausesBetweenGroups(t *testing.T) {
+	ctx := t.Context()
+
+	const providerLatency = 40 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(providerLatency)
+		writeOllamaVectors(w, r)
+	}))
+	defer srv.Close()
+
+	_, db, syncer := setupTestVault(t, map[string]string{
+		"notes/a.md": "---\nid: a\ntitle: A\n---\n# A\n\nAlpha body.\n",
+		"notes/b.md": "---\nid: b\ntitle: B\n---\n# B\n\nBeta body.\n",
+		"notes/c.md": "---\nid: c\ntitle: C\n---\n# C\n\nGamma body.\n",
+	})
+	if _, err := syncer.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	groups := countPendingChunks(t, db)
+
+	cfg := config.EmbeddingConfig{Provider: "ollama", BaseURL: srv.URL, Model: "mock", BatchSize: 1, Concurrency: 1, IsLocal: true, MaxBusyPercent: 50}
+	emb, _ := search.NewEmbedder(cfg)
+	vi, _ := search.NewVectorIndex(db, emb, cfg)
+
+	start := time.Now()
+	if embedded, _, err := vi.EmbedPending(ctx); err != nil || embedded != groups {
+		t.Fatalf("EmbedPending = (%d, %v), want (%d, nil)", embedded, err, groups)
+	}
+	// At 50% every group after the first waits at least as long as the previous group took.
+	if minElapsed := time.Duration(2*groups-1) * providerLatency; time.Since(start) < minElapsed {
+		t.Fatalf("EmbedPending took %v, want >= %v with max_busy_percent=50", time.Since(start), minElapsed)
 	}
 }

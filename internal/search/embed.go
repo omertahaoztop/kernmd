@@ -575,9 +575,15 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 	// Commit after every group of concurrent batches so progress survives interruption
 	// and a failing batch only loses its own group.
 	groupSize := max(1, v.cfg.BatchSize) * max(1, v.cfg.Concurrency)
+	var lastGroup time.Duration
 	for start := 0; start < len(pending); start += groupSize {
+		if err := v.throttle(ctx, lastGroup); err != nil {
+			return embedded, skippedPrivate, err
+		}
 		group := pending[start:min(start+groupSize, len(pending))]
+		groupStart := time.Now()
 		stored, dims, err := v.embedAndStoreGroup(ctx, group, expectedDims)
+		lastGroup = time.Since(groupStart)
 		embedded += stored
 		if err != nil {
 			if embedded > 0 {
@@ -599,6 +605,23 @@ func (v *VectorIndex) embedPendingLocked(ctx context.Context) (embedded int, ski
 type pendingChunk struct {
 	id   int64
 	text string
+}
+
+// throttle pauses after a group that took busy so embedding uses at most MaxBusyPercent of wall time.
+func (v *VectorIndex) throttle(ctx context.Context, busy time.Duration) error {
+	p := v.cfg.MaxBusyPercent
+	if busy <= 0 || p <= 0 || p >= 100 {
+		return nil
+	}
+	pause := busy * time.Duration(100-p) / time.Duration(p)
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // embedAndStoreGroup embeds group with the configured batch size and concurrency and commits the
