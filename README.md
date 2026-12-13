@@ -6,6 +6,8 @@ A single-binary Markdown knowledge engine written in pure Go (`CGO_ENABLED=0`). 
 
 `Go 1.27+` · `CGO_ENABLED=0` · `Zero Vault Lock-in` · `MIT License`
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/omertahaoztop-kernmd-2xmmsu?v=ec48e841521adcea905fb2c15cce96ab)](https://m8ven.ai/mcp/omertahaoztop-kernmd-2xmmsu?s=readme)
+
 ![kernmd split Markdown editor, Mermaid preview, and Inspector](docs/screenshots/editor-light.png)
 
 ## For LLMs (One-Prompt Setup)

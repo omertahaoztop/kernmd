@@ -6,6 +6,8 @@ Saf Go (`CGO_ENABLED=0`) ile yazılmış tek binary Markdown bilgi motoru. Düz 
 
 `Go 1.27+` | `CGO_ENABLED=0` | `Kasa Kilidi Yok` | `MIT Lisansı`
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/omertahaoztop-kernmd-2xmmsu?v=ec48e841521adcea905fb2c15cce96ab)](https://m8ven.ai/mcp/omertahaoztop-kernmd-2xmmsu?s=readme)
+
 ![kernmd bölünmüş Markdown düzenleyici, Mermaid ön izleme ve Denetçi paneli](docs/screenshots/editor-light.png)
 
 ## LLM için tek prompt ile kurulum
