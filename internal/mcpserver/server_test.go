@@ -1154,3 +1154,91 @@ func TestMCPTaskInboxCheckpointAndUntrustedNotice(t *testing.T) {
 		t.Fatalf("HEAD changed after km_checkpoint create/restore: got %s, want %s", headAfter, headBefore)
 	}
 }
+
+func TestToolAnnotations(t *testing.T) {
+	env := setupTestEnv(t)
+	srv := env.svc.ServerForScope(ScopeReadWrite)
+	cs := connectInMemory(t, srv)
+
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+
+	type wantHints struct {
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
+	}
+	expected := map[string]wantHints{
+		"km_search":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_read":        {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_context":     {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_list":        {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_recent":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_triage":      {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_task_list":   {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"km_write":       {readOnly: false, destructive: true, idempotent: true, openWorld: false},
+		"km_edit":        {readOnly: false, destructive: true, idempotent: false, openWorld: false},
+		"km_delete":      {readOnly: false, destructive: true, idempotent: false, openWorld: false},
+		"km_task_upsert": {readOnly: false, destructive: false, idempotent: false, openWorld: false},
+		"km_inbox_add":   {readOnly: false, destructive: false, idempotent: false, openWorld: true},
+		"km_checkpoint":  {readOnly: false, destructive: true, idempotent: false, openWorld: false},
+	}
+
+	if len(res.Tools) != len(expected) {
+		t.Fatalf("tool count = %d, want %d", len(res.Tools), len(expected))
+	}
+
+	seen := make(map[string]bool, len(res.Tools))
+	for _, tool := range res.Tools {
+		want, ok := expected[tool.Name]
+		if !ok {
+			t.Fatalf("unexpected tool %q", tool.Name)
+		}
+		seen[tool.Name] = true
+
+		if tool.Annotations == nil {
+			t.Fatalf("%s: Annotations is nil", tool.Name)
+		}
+		if tool.Annotations.DestructiveHint == nil {
+			t.Fatalf("%s: DestructiveHint is nil", tool.Name)
+		}
+		if tool.Annotations.OpenWorldHint == nil {
+			t.Fatalf("%s: OpenWorldHint is nil", tool.Name)
+		}
+
+		raw, err := json.Marshal(tool.Annotations)
+		if err != nil {
+			t.Fatalf("%s: marshal annotations: %v", tool.Name, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("%s: unmarshal annotations: %v", tool.Name, err)
+		}
+
+		checks := map[string]bool{
+			"readOnlyHint":    want.readOnly,
+			"destructiveHint": want.destructive,
+			"idempotentHint":  want.idempotent,
+			"openWorldHint":   want.openWorld,
+		}
+		for key, wantVal := range checks {
+			rawVal, exists := got[key]
+			if !exists {
+				t.Fatalf("%s: JSON missing key %q in %s", tool.Name, key, string(raw))
+			}
+			boolVal, isBool := rawVal.(bool)
+			if !isBool || boolVal != wantVal {
+				t.Fatalf("%s: %s = %#v, want %v (json=%s)", tool.Name, key, rawVal, wantVal, string(raw))
+			}
+		}
+	}
+
+	for name := range expected {
+		if !seen[name] {
+			t.Fatalf("missing expected tool %q", name)
+		}
+	}
+}

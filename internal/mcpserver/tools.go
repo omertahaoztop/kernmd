@@ -223,6 +223,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_search",
 		Description: "Search vault notes using hybrid, lexical, semantic, title, or permalink queries.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SearchInput) (*mcp.CallToolResult, SearchResult, error) {
 		out, err := s.handleSearch(ctx, scope, in)
 		return nil, out, err
@@ -231,6 +237,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_read",
 		Description: "Read a note by path, id, or stem, with optional section slicing, line range, or metadata-only mode.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ReadInput) (*mcp.CallToolResult, ReadResult, error) {
 		out, err := s.handleRead(ctx, scope, in)
 		return nil, out, err
@@ -239,6 +251,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_context",
 		Description: "Traverse bounded graph neighbors and typed edges around a note.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ContextInput) (*mcp.CallToolResult, graph.ContextResult, error) {
 		out, err := s.handleContext(ctx, scope, in)
 		return nil, out, err
@@ -247,6 +265,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_list",
 		Description: "List indexed notes matching path, kind, status, project, and tag filters.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ListInput) (*mcp.CallToolResult, ListResult, error) {
 		out, err := s.handleList(ctx, scope, in)
 		return nil, out, err
@@ -255,6 +279,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_recent",
 		Description: "List recently modified notes ordered by modification time.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RecentInput) (*mcp.CallToolResult, RecentResult, error) {
 		out, err := s.handleRecent(ctx, scope, in)
 		return nil, out, err
@@ -263,6 +293,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_triage",
 		Description: "Run vault health checks for broken links, wiki schema, secrets, review dates, orphans, and embeddings.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TriageInput) (*mcp.CallToolResult, doctor.Report, error) {
 		out, err := s.handleTriage(ctx, scope, in)
 		return nil, out, err
@@ -271,6 +307,12 @@ func (s *Service) registerReadTools(srv *mcp.Server, scope Scope) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_task_list",
 		Description: "List Markdown-backed tasks with status, project, priority, tag, and overdue filtering.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskListInput) (*mcp.CallToolResult, TaskListResult, error) {
 		out, err := s.handleTaskList(ctx, scope, in)
 		return nil, out, err
@@ -281,6 +323,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_write",
 		Description: "Create or overwrite a note atomically with checksum conflict detection and inline index sync.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(true),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput) (*mcp.CallToolResult, WriteResult, error) {
 		out, err := s.handleWrite(ctx, in)
 		return nil, out, err
@@ -289,6 +337,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_edit",
 		Description: "Apply a targeted checksum-guarded text replacement inside an existing note and sync the index inline.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(true),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in EditInput) (*mcp.CallToolResult, WriteResult, error) {
 		out, err := s.handleEdit(ctx, in)
 		return nil, out, err
@@ -297,6 +351,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_delete",
 		Description: "Delete an existing note after verifying its checksum and update the index inline.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(true),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in DeleteInput) (*mcp.CallToolResult, DeleteResult, error) {
 		out, err := s.handleDelete(ctx, in)
 		return nil, out, err
@@ -305,6 +365,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_task_upsert",
 		Description: "Create or update a Markdown-backed task note with non-destructive frontmatter preservation.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TaskUpsertInput) (*mcp.CallToolResult, tasks.Task, error) {
 		out, err := s.handleTaskUpsert(ctx, in)
 		return nil, out, err
@@ -313,6 +379,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_inbox_add",
 		Description: "Capture an untrusted raw note or SSRF-safe URL clip into raw/.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(true),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in InboxAddInput) (*mcp.CallToolResult, inbox.Item, error) {
 		out, err := s.handleInboxAdd(ctx, in)
 		return nil, out, err
@@ -321,6 +393,12 @@ func (s *Service) registerWriteTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "km_checkpoint",
 		Description: "Create, list, or restore private-ref Git vault checkpoints without altering HEAD.",
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(true),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(false),
+		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in CheckpointInput) (*mcp.CallToolResult, CheckpointResult, error) {
 		out, err := s.handleCheckpoint(ctx, in)
 		return nil, out, err
