@@ -348,13 +348,14 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// Graceful shutdown
+	client.CloseIdleConnections()
 	cancelServe()
 	select {
 	case err := <-serveErrCh:
 		if err != nil {
 			t.Fatalf("serve shutdown returned error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for serve shutdown")
 	}
 }
@@ -909,13 +910,14 @@ func TestPhase2EndToEndWorkflow(t *testing.T) {
 		}
 	}
 
+	client.CloseIdleConnections()
 	cancelServe()
 	select {
 	case err := <-serveErrCh:
 		if err != nil {
 			t.Fatalf("serve shutdown error: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for serve shutdown")
 	}
 }
