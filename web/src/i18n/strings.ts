@@ -569,7 +569,7 @@ const tr: Dictionary = {
   inboxModeFile: 'Dosya yükle',
   inboxNoteTitlePlaceholder: 'Başlık (isteğe bağlı)…',
   inboxNoteContentPlaceholder: 'Ham not yaz, alıntı yapıştır veya kenar notu düş…',
-  inboxUrlPlaceholder: 'https://ornek.com/yazi',
+  inboxUrlPlaceholder: 'https://example.com/yazi',
   inboxClipNotesPlaceholder: 'Bağlam veya kenar notu (isteğe bağlı)…',
   inboxTagsPlaceholder: 'Etiketler (virgülle)',
   inboxAddNote: 'raw/ içine kaydet',

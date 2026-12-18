@@ -235,6 +235,10 @@ Yapılandırma dosyası arama sırası: açık `--config`, `KERNMD_CONFIG`, otom
 
 </details>
 
+## Gizlilik
+
+kernmd telemetri veya analitik toplamadan yerelde çalışır. Kasa dosyaları ile SQLite dizini diskte kalır. Dış ağ istekleri yalnız yapılandırdığın embedding sağlayıcısı etkinse, URL kırpma (`km_inbox_add` veya Web/REST gelen kutusu) kullanıldığında ya da `git_auto_sync` açıldığında yapılır. Ayrıntı için [`PRIVACY.md`](PRIVACY.md) dosyasına bak.
+
 ## Lisans
 
 MIT. Ayrıntı için [`LICENSE`](LICENSE) dosyasına bak.

@@ -235,6 +235,10 @@ Config file resolution: explicit `--config` -> `KERNMD_CONFIG` -> auto-discovere
 
 </details>
 
+## Privacy
+
+kernmd runs locally with zero telemetry or analytics. Vault files and the SQLite index stay on disk. Outbound requests happen only when an embedding provider is configured, URL clipping is used (`km_inbox_add` with `mode: "clip"`, `POST /api/v1/inbox`, or the Web UI inbox), or `git_auto_sync` is enabled. See [`PRIVACY.md`](PRIVACY.md).
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
