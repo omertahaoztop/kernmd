@@ -87,7 +87,7 @@ GitHub Releases sayfasından statik `CGO_ENABLED=0` arşivlerini (`linux/amd64`,
 
 ### Kaynaktan derleme
 
-Go 1.27+ ve Node.js 22+ gerekir:
+Go 1.27+ ve Node.js 26+ gerekir:
 
 ```bash
 make build

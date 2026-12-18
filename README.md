@@ -87,7 +87,7 @@ Download prebuilt static `CGO_ENABLED=0` archives (`linux/amd64`, `linux/arm64`,
 
 ### Build from source
 
-Requires Go 1.27+ and Node.js 22+:
+Requires Go 1.27+ and Node.js 26+:
 
 ```bash
 make build

@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Go 1.27 or newer
-- Node.js 22 or newer and npm
+- Node.js 26 or newer and npm
 
 ## Development Setup
 

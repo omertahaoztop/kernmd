@@ -16,7 +16,7 @@ Dosya düzenlemeden, binary kurmadan veya yapay zeka istemcilerini bağlamadan �
 
 | Soru | Seçenekler |
 |---|---|
-| **1. Kurulum yöntemi** | **a) Hazır sürüm binary'si + SHA-256 doğrulama** *(Sürüm varsa önerilen)* <br> **b) Kaynaktan derleme** (`Go 1.27+` ve `Node.js 22+` ile `make build`) <br> **c) Docker Compose** (`7474` portundan konteyner sunucusu) |
+| **1. Kurulum yöntemi** | **a) Hazır sürüm binary'si + SHA-256 doğrulama** *(Sürüm varsa önerilen)* <br> **b) Kaynaktan derleme** (`Go 1.27+` ve `Node.js 26+` ile `make build`) <br> **c) Docker Compose** (`7474` portundan konteyner sunucusu) |
 | **2. Çalışma kipi** | **a) Yerel masaüstü** (`kernmd serve --local`, `127.0.0.1:7474` adresi, token yok) *(Tek kullanıcı için önerilen)* <br> **b) Sunucu kipi** (`kernmd serve --listen :7474`, `read`/`readwrite` token'ları, isteğe bağlı `systemd` veya Docker) |
 | **3. Kasa** | **a) Mevcut Markdown / Obsidian klasörü** (olduğu yerde dizinlenir, kasa içine dosya yazılmaz) <br> **b) Yeni boş kasa** (`kernmd init <yol>`) <br> **c) Demo kasa** (`kernmd init <yol> --demo`, örnek `wiki/`, `tasks/`, `raw/`, `decisions/` oluşturur) |
 | **4. Arama ve gömüler** | **a) Yalnız yerel FTS5 (`none`)** (API anahtarı gerekmez, anında çevrimdışı başlar) *(Önerilen)* <br> **b) Yerel Ollama (`ollama`)** (yoğun anlamsal + RRF hibrit arama; özel notlar da yerelde gömülebilir) <br> **c) OpenAI uyumlu / OpenRouter (`openai`)** (uzak gömüler; `visibility: private` notları ve hassas klasörler yalnızca FTS5'te kalır) |
@@ -67,7 +67,7 @@ Henüz bir GitHub sürümü yoksa (`TAG` boşsa) kullanıcıya bildirip Seçenek
 
 ### Seçenek 1b: Kaynaktan derleme
 
-Go 1.27+ ve Node.js 22+ gerekir:
+Go 1.27+ ve Node.js 26+ gerekir:
 
 ```bash
 git clone https://github.com/omertahaoztop/kernmd.git

@@ -16,7 +16,7 @@ Before modifying files, installing binaries, or wiring AI clients:
 
 | Question | Choices |
 |---|---|
-| **1. Install method** | **a) Prebuilt release binary + SHA-256 verify** *(Recommended when releases exist)* <br> **b) Build from source** (`Go 1.27+` & `Node.js 22+` via `make build`) <br> **c) Docker Compose** (containerized server on port `7474`) |
+| **1. Install method** | **a) Prebuilt release binary + SHA-256 verify** *(Recommended when releases exist)* <br> **b) Build from source** (`Go 1.27+` & `Node.js 26+` via `make build`) <br> **c) Docker Compose** (containerized server on port `7474`) |
 | **2. Runtime mode** | **a) Local desktop** (`kernmd serve --local`, binds `127.0.0.1:7474`, no Bearer tokens) *(Recommended for single user)* <br> **b) Self-hosted server** (`kernmd serve --listen :7474`, scoped `read`/`readwrite` tokens, optional `systemd` or Docker) |
 | **3. Vault** | **a) Existing Markdown / Obsidian folder** (indexed in place, zero files written inside vault) <br> **b) New empty vault** (`kernmd init <path>`) <br> **c) Demo vault** (`kernmd init <path> --demo`, seeds sample `wiki/`, `tasks/`, `raw/`, `decisions/`) |
 | **4. Search & embeddings** | **a) Local FTS5 only (`none`)** — zero API keys, instant offline start *(Recommended)* <br> **b) Local Ollama (`ollama`)** — dense semantic + RRF hybrid search; private notes can be embedded locally <br> **c) OpenAI-compatible / OpenRouter (`openai`)** — remote embeddings; `visibility: private` notes & sensitive dirs stay FTS5-only |
@@ -67,7 +67,7 @@ If no GitHub Release exists yet (`TAG` is empty), tell the user and fall back to
 
 ### Option 1b: Build from Source
 
-Requires Go 1.27+ and Node.js 22+:
+Requires Go 1.27+ and Node.js 26+:
 
 ```bash
 git clone https://github.com/omertahaoztop/kernmd.git
