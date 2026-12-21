@@ -16,17 +16,17 @@
     "@codemirror/state": "^6.5.0",
     "@codemirror/view": "^6.44.3",
     "dompurify": "^3.2.4",
-    "lucide-react": "^1.90.0",
-    "marked": "^18.4.1",
+    "lucide-react": "^1.94.0",
+    "marked": "^18.4.2",
     "mermaid": "^12.4.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@types/react": "^19.0.10",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^5.7.3",
-    "vite": "^8.4.1"
+    "vite": "^8.4.4"
   }
 }
