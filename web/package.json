@@ -18,7 +18,7 @@
     "dompurify": "^3.2.4",
     "lucide-react": "^1.94.0",
     "marked": "^18.4.2",
-    "mermaid": "^12.4.1",
+    "mermaid": "^13.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
