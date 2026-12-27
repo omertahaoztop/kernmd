@@ -21,6 +21,7 @@ type Scope string
 const (
 	ScopeRead      Scope = "read"
 	ScopeReadWrite Scope = "readwrite"
+	ScopeIngest    Scope = "ingest"
 )
 
 const defaultHTTPSessionTimeout = 30 * time.Minute
@@ -65,7 +66,7 @@ func New(deps Deps) *Service {
 		deps.ServerName = "kernmd"
 	}
 	if deps.ServerVersion == "" {
-		deps.ServerVersion = "0.1.0"
+		deps.ServerVersion = "0.2.0"
 	}
 
 	s := &Service{deps: deps}

@@ -1057,7 +1057,8 @@ func TestCLIClientsInstallStatusUninstallAndHooks(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &ssOut); err != nil {
 		t.Fatalf("decode session-start json: %v\nraw: %s", err, out.String())
 	}
-	if !strings.Contains(ssOut.Context, `<kernmd_context type="reference_data">`) ||
+	if !strings.Contains(ssOut.Context, `<kernmd_context nonce="`) ||
+		!strings.Contains(ssOut.Context, `type="reference_data">`) ||
 		!strings.Contains(ssOut.Context, "wiki/service-a.md") ||
 		strings.Contains(ssOut.Context, "kasa/secret.md") ||
 		strings.Contains(ssOut.Context, "PRIVATE_SECRET_DO_NOT_LEAK") {

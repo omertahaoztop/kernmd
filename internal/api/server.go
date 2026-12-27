@@ -230,6 +230,7 @@ func NewServer(deps Deps) http.Handler {
 	mux.HandleFunc("GET /api/v1/search", s.handleSearch)
 	mux.HandleFunc("GET /api/v1/graph", s.handleGraph)
 	mux.HandleFunc("GET /api/v1/graph/export", s.handleGraphExport)
+	mux.HandleFunc("GET /api/v1/export/bundle", s.handleExportBundle)
 	mux.HandleFunc("GET /api/v1/triage", s.handleTriage)
 	mux.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
 	mux.HandleFunc("POST /api/v1/tasks", s.handlePostTask)

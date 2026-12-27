@@ -101,6 +101,14 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		err = runHook(ctx, args[1:], stdin, stdout, stderr)
 	case "receipts":
 		err = runReceipts(args[1:], stdout, stderr)
+	case "link":
+		err = runLink(args[1:], stdout, stderr)
+	case "unlink":
+		err = runUnlink(args[1:], stdout, stderr)
+	case "links":
+		err = runLinks(args[1:], stdout, stderr)
+	case "export":
+		err = runExport(ctx, args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown subcommand %q\n", args[0])
 		printUsage(stderr)
@@ -130,8 +138,12 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  doctor               Check links, wiki schema, secrets, review dates, and orphans")
 	_, _ = fmt.Fprintln(w, "  benchmark <file>     Run precision@K evaluation on golden questions JSON")
 	_, _ = fmt.Fprintln(w, "  graph export         Export knowledge graph as GraphML or CSV")
+	_, _ = fmt.Fprintln(w, "  export --bundle      Export secret-free, non-private Markdown summary bundle")
 	_, _ = fmt.Fprintln(w, "  checkpoint           Create, list, or restore private-ref Git checkpoints")
 	_, _ = fmt.Fprintln(w, "  clients              Manage agent client configs, skills, and hook wiring")
+	_, _ = fmt.Fprintln(w, "  link [repo]          Link a repo/worktree to a vault project in external registry")
+	_, _ = fmt.Fprintln(w, "  unlink [repo]        Remove a project link from external registry")
+	_, _ = fmt.Fprintln(w, "  links                List registered project-to-vault links")
 	_, _ = fmt.Fprintln(w, "  hook                 Run scoped agent lifecycle hook handlers")
 	_, _ = fmt.Fprintln(w, "  receipts             List metadata-only Stop hook activation receipts")
 	_, _ = fmt.Fprintln(w, "  version              Print version")
@@ -844,7 +856,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		return err
 	}
 
-	env, err := openRuntimeEnv(ctx, cfg, false)
+	env, err := openRuntimeEnv(ctx, cfg, cfg.Embedding.Provider != "" && cfg.Embedding.Provider != "none")
 	if err != nil {
 		return err
 	}
@@ -1014,6 +1026,9 @@ func openRuntimeEnv(ctx context.Context, cfg config.Config, loadVec bool) (*runt
 		}
 	}
 
+	searcher := search.NewHybridSearcher(db, store, vec)
+	searcher.SetSynonyms(cfg.Synonyms)
+
 	return &runtimeEnv{
 		cfg:      cfg,
 		store:    store,
@@ -1022,7 +1037,7 @@ func openRuntimeEnv(ctx context.Context, cfg config.Config, loadVec bool) (*runt
 		graph:    graph.NewService(db),
 		embedder: embedder,
 		vec:      vec,
-		searcher: search.NewHybridSearcher(db, store, vec),
+		searcher: searcher,
 	}, nil
 }
 
@@ -1220,6 +1235,123 @@ func printIssue(w io.Writer, iss doctor.Issue) {
 		return
 	}
 	_, _ = fmt.Fprintf(w, "  [%s] %s\n", iss.Category, iss.Message)
+}
+
+func runExport(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		configPath   string
+		vaultPath    string
+		stateDir     string
+		bundle       bool
+		outPath      string
+		project      string
+		pathPrefix   string
+		maxBytes     int
+		includeTasks bool
+		dryRun       bool
+		jsonOut      bool
+	)
+	fs.StringVar(&configPath, "config", "", "Path to YAML config file")
+	fs.StringVar(&vaultPath, "vault", "", "Vault directory path")
+	fs.StringVar(&stateDir, "state-dir", "", "State directory path")
+	fs.BoolVar(&bundle, "bundle", false, "Export clean summary bundle Markdown")
+	fs.StringVar(&outPath, "o", "", "Output file path (writes atomically with 0600; defaults to stdout)")
+	fs.StringVar(&project, "project", "", "Filter notes by project")
+	fs.StringVar(&pathPrefix, "path-prefix", "", "Filter notes by path prefix")
+	fs.IntVar(&maxBytes, "max-bytes", doctor.DefaultBundleMaxBytes, "Maximum bundle size in bytes")
+	fs.BoolVar(&includeTasks, "include-tasks", true, "Include open non-private tasks summary")
+	fs.BoolVar(&dryRun, "dry-run", false, "Report included/skipped notes without writing bundle content")
+	fs.BoolVar(&jsonOut, "json", false, "Output JSON summary/result")
+
+	if _, err := parseFlagsInterspersed(fs, args); err != nil {
+		return err
+	}
+	if !bundle {
+		return errors.New("usage: kernmd export --bundle [-o FILE] [--project NAME] [--path-prefix PREFIX] [--max-bytes N] [--dry-run] [--json]")
+	}
+
+	cfg, err := loadCommandConfig(configPath, config.Overrides{
+		VaultPath: vaultPath,
+		StateDir:  stateDir,
+	})
+	if err != nil {
+		return err
+	}
+
+	env, err := openRuntimeEnv(ctx, cfg, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = env.Close() }()
+
+	res, err := doctor.BuildBundle(ctx, env.store, env.db, env.graph, doctor.BundleOptions{
+		Project:      project,
+		PathPrefix:   pathPrefix,
+		MaxBytes:     maxBytes,
+		IncludeTasks: includeTasks,
+	})
+	if err != nil {
+		return err
+	}
+
+	if dryRun {
+		res.Markdown = ""
+		if jsonOut {
+			return writePrettyJSON(stdout, res)
+		}
+		_, _ = fmt.Fprintf(stdout, "included: %d | skipped: %d | bytes: %d | truncated: %v\n",
+			len(res.Included), len(res.Skipped), res.TotalBytes, res.Truncated)
+		for _, sk := range res.Skipped {
+			_, _ = fmt.Fprintf(stdout, "  skip [%s] %s\n", sk.Reason, sk.Path)
+		}
+		return nil
+	}
+
+	if jsonOut {
+		return writePrettyJSON(stdout, res)
+	}
+	if strings.TrimSpace(outPath) == "" {
+		_, err = io.WriteString(stdout, res.Markdown)
+		return err
+	}
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create output dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".kernmd-bundle-*")
+	if err != nil {
+		return fmt.Errorf("create temp bundle: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(res.Markdown); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return err
+	}
+	cleanup = false
+	_, _ = fmt.Fprintf(stderr, "wrote %s (%d bytes, %d included, %d skipped)\n",
+		outPath, res.TotalBytes, len(res.Included), len(res.Skipped))
+	return nil
 }
 
 func runGraph(ctx context.Context, args []string, stdout, stderr io.Writer) error {

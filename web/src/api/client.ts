@@ -139,6 +139,7 @@ export interface TriageIssue {
   severity: 'error' | 'warning' | string;
   category: string;
   path?: string;
+  related_path?: string;
   line?: number;
   message: string;
 }
@@ -510,6 +511,24 @@ class KernmdClient {
 
   async getTriage(): Promise<TriageReport> {
     return this.request<TriageReport>('/api/v1/triage');
+  }
+
+  async downloadBundle(): Promise<void> {
+    const res = await fetch('/api/v1/export/bundle', {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `Export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'kernmd-bundle.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async syncVault(): Promise<SyncResponse> {

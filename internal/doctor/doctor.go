@@ -23,11 +23,12 @@ import (
 )
 
 type Issue struct {
-	Severity string `json:"severity"`
-	Category string `json:"category"`
-	Path     string `json:"path,omitempty"`
-	Line     int    `json:"line,omitempty"`
-	Message  string `json:"message"`
+	Severity    string `json:"severity"`
+	Category    string `json:"category"`
+	Path        string `json:"path,omitempty"`
+	RelatedPath string `json:"related_path,omitempty"`
+	Line        int    `json:"line,omitempty"`
+	Message     string `json:"message"`
 }
 
 type Report struct {
@@ -348,6 +349,9 @@ func Run(ctx context.Context, store *vault.Store, db *index.DB, g *graph.Service
 			}
 		}
 	}
+
+	auditIssues := detectDuplicatesAndContradictions(ctx, store, allNotes, fg, g, vec)
+	report.Warnings = append(report.Warnings, auditIssues...)
 
 	if vec == nil || vec.Embedder() == nil {
 		report.EmbeddingStatus = "disabled"

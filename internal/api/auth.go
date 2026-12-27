@@ -127,11 +127,15 @@ func constantTimeEqual(provided, expected string) bool {
 func (s *server) authenticateBearer(token string) (mcpserver.Scope, bool) {
 	writeMatch := constantTimeEqual(token, s.cfg.WriteToken)
 	readMatch := constantTimeEqual(token, s.cfg.ReadToken)
+	ingestMatch := constantTimeEqual(token, s.cfg.IngestToken)
 	if writeMatch {
 		return mcpserver.ScopeReadWrite, true
 	}
 	if readMatch {
 		return mcpserver.ScopeRead, true
+	}
+	if ingestMatch {
+		return mcpserver.ScopeIngest, true
 	}
 	return "", false
 }
@@ -298,7 +302,13 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if isAPI && isMutatingMethod(r.Method) && cleanPath != "/api/v1/auth/logout" && ac.scope != mcpserver.ScopeReadWrite {
+		if ac.scope == mcpserver.ScopeIngest {
+			// Ingest tokens are strictly write-only for POST /api/v1/inbox and cannot read or open sessions.
+			if cleanPath != "/api/v1/inbox" || r.Method != http.MethodPost {
+				writeError(w, http.StatusForbidden, "ingest scope only allows POST /api/v1/inbox")
+				return
+			}
+		} else if isAPI && isMutatingMethod(r.Method) && cleanPath != "/api/v1/auth/logout" && ac.scope != mcpserver.ScopeReadWrite {
 			writeError(w, http.StatusForbidden, "readwrite scope required")
 			return
 		}
@@ -342,6 +352,10 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	scope, ok := s.authenticateBearer(token)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "invalid token")
+		return
+	}
+	if scope == mcpserver.ScopeIngest {
+		writeError(w, http.StatusForbidden, "ingest token cannot create browser sessions")
 		return
 	}
 

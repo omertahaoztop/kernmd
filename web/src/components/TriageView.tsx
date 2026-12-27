@@ -3,10 +3,11 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUpRight,
+  Download,
   Menu,
   RefreshCw,
 } from 'lucide-react';
-import type { TriageIssue, TriageReport } from '../api/client';
+import { api, type TriageIssue, type TriageReport } from '../api/client';
 import { formatString, useI18n } from '../i18n/strings';
 
 interface TriageViewProps {
@@ -24,6 +25,8 @@ type TriageTab =
   | 'review_due'
   | 'stale'
   | 'supersedes'
+  | 'duplicate'
+  | 'contradiction'
   | 'orphans'
   | 'untriaged_raw'
   | 'low_confidence'
@@ -50,6 +53,8 @@ export function TriageView({
       review_due: [],
       stale: [],
       supersedes: [],
+      duplicate: [],
+      contradiction: [],
       schema: [],
       confidence: [],
     };
@@ -62,6 +67,8 @@ export function TriageView({
       else if (iss.category === 'review_due') map.review_due.push(iss);
       else if (iss.category === 'stale') map.stale.push(iss);
       else if (iss.category === 'supersedes') map.supersedes.push(iss);
+      else if (iss.category === 'duplicate') map.duplicate.push(iss);
+      else if (iss.category === 'contradiction') map.contradiction.push(iss);
       else if (iss.category === 'confidence') map.confidence.push(iss);
       else map.schema.push(iss);
     }
@@ -77,6 +84,8 @@ export function TriageView({
     { id: 'review_due', label: t.tabReviewDue, count: grouped.review_due.length },
     { id: 'stale', label: t.tabStale, count: grouped.stale.length },
     { id: 'supersedes', label: t.tabSupersedes, count: grouped.supersedes.length },
+    { id: 'duplicate', label: t.tabDuplicates, count: grouped.duplicate.length },
+    { id: 'contradiction', label: t.tabContradictions, count: grouped.contradiction.length },
     { id: 'orphans', label: t.tabOrphans, count: report?.orphans.length ?? 0 },
     { id: 'untriaged_raw', label: t.tabUntriagedRaw, count: untriagedRaw.length },
     { id: 'low_confidence', label: t.tabLowConfidence, count: lowConfidence.length },
@@ -105,15 +114,29 @@ export function TriageView({
           </button>
           <h1 className="view-title">{t.triageTitle}</h1>
         </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          onClick={onRefresh}
-          disabled={loading}
-        >
-          <RefreshCw size={13} className={loading ? 'spin' : ''} />
-          <span>{t.refresh}</span>
-        </button>
+        <div className="topbar-right" style={{ display: 'flex', gap: '8px' }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              api.downloadBundle().catch((err: unknown) => {
+                window.alert(err instanceof Error ? err.message : String(err));
+              });
+            }}
+          >
+            <Download size={13} />
+            <span>{t.exportBundle}</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={onRefresh}
+            disabled={loading}
+          >
+            <RefreshCw size={13} className={loading ? 'spin' : ''} />
+            <span>{t.refresh}</span>
+          </button>
+        </div>
       </header>
 
       {report && (
@@ -231,10 +254,11 @@ export function TriageView({
         ) : (
           <ul className="triage-list">
             {activeIssues.map((iss, idx) => (
-              <li key={`${iss.path ?? 'vault'}-${iss.line ?? 0}-${iss.category}-${idx}`}>
+              <li key={`${iss.path ?? 'vault'}-${iss.line ?? 0}-${iss.category}-${idx}`} className="triage-row-wrap" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <button
                   type="button"
                   className="triage-row"
+                  style={{ flex: 1 }}
                   disabled={!iss.path}
                   onClick={() => {
                     if (iss.path) onOpenNote(iss.path, iss.line);
@@ -265,6 +289,15 @@ export function TriageView({
                     </span>
                   )}
                 </button>
+                {iss.related_path && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm mono"
+                    onClick={() => onOpenNote(iss.related_path!)}
+                  >
+                    {formatString(t.relatedNoteLabel, { path: iss.related_path })}
+                  </button>
+                )}
               </li>
             ))}
           </ul>

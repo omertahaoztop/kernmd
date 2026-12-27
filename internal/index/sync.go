@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -131,6 +133,9 @@ func (s *Syncer) syncLocked(ctx context.Context) (SyncStats, []changeEvent, erro
 	defer s.syncMu.Unlock()
 
 	if err := s.db.BindVaultRoot(s.store.Root()); err != nil {
+		return stats, nil, err
+	}
+	if err := s.refreshFTSEnrichmentIfNeeded(ctx); err != nil {
 		return stats, nil, err
 	}
 
@@ -554,7 +559,7 @@ func upsertNoteTx(ctx context.Context, tx *sql.Tx, store *vault.Store, note vaul
 
 	chunks := vault.ChunkNote(note, 0, 0)
 	for _, ch := range chunks {
-		folded := FoldText(ch.Text)
+		folded := EnrichFoldedTokens(ch.Text)
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO chunks(note_path, chunk_index, heading_path, start_line, end_line, raw_text, folded_text, embed_text)
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -680,6 +685,199 @@ func FoldText(s string) string {
 		}
 	}
 	return b.String()
+}
+
+var (
+	isoDatePattern     = regexp.MustCompile(`\b(\d{4})-(\d{2})-(\d{2})\b`)
+	dottedDatePattern  = regexp.MustCompile(`\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b`)
+	trTextDatePattern  = regexp.MustCompile(`\b(\d{1,2})\s+([a-z]{3,12})\b`)
+	groupedNumPattern  = regexp.MustCompile(`\b(\d{1,3}(?:[.,]\d{3})+)\b`)
+	shortCodePattern   = regexp.MustCompile(`\b([A-Za-z]{1,4})-(\d{1,6})\b`)
+	ipv4AddrPattern    = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
+	turkishMonthPrefix = map[string]string{
+		"ocak": "oca", "oca": "oca",
+		"subat": "sub", "sub": "sub",
+		"mart": "mar", "mar": "mar",
+		"nisan": "nis", "nis": "nis",
+		"mayis": "may", "may": "may",
+		"haziran": "haz", "haz": "haz",
+		"temmuz": "tem", "tem": "tem",
+		"agustos": "agu", "agu": "agu",
+		"eylul": "eyl", "eyl": "eyl",
+		"ekim": "eki", "eki": "eki",
+		"kasim": "kas", "kas": "kas",
+		"aralik": "ara", "ara": "ara",
+	}
+	monthNumToCode = [13]string{"", "oca", "sub", "mar", "nis", "may", "haz", "tem", "agu", "eyl", "eki", "kas", "ara"}
+)
+
+func matchTurkishMonthCode(word string) (string, bool) {
+	for prefix, code := range turkishMonthPrefix {
+		if len(prefix) >= 4 && strings.HasPrefix(word, prefix) {
+			return code, true
+		}
+		if word == prefix {
+			return code, true
+		}
+	}
+	return "", false
+}
+
+// EnrichFoldedTokens folds text to lowercase ASCII and appends canonical tokens
+// for dates (d3_ara), grouped numbers (18500), and short hyphenated codes (d68).
+func EnrichFoldedTokens(raw string) string {
+	folded := FoldText(raw)
+	if folded == "" {
+		return ""
+	}
+	seen := make(map[string]bool)
+	var extra []string
+	add := func(tok string) {
+		if tok == "" || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		extra = append(extra, tok)
+	}
+
+	for _, m := range isoDatePattern.FindAllStringSubmatch(folded, -1) {
+		month, err1 := strconv.Atoi(m[2])
+		day, err2 := strconv.Atoi(m[3])
+		if err1 == nil && err2 == nil && month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+			add(fmt.Sprintf("d%d_%s", day, monthNumToCode[month]))
+		}
+	}
+	for _, m := range dottedDatePattern.FindAllStringSubmatch(folded, -1) {
+		day, err1 := strconv.Atoi(m[1])
+		month, err2 := strconv.Atoi(m[2])
+		if err1 == nil && err2 == nil && month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+			add(fmt.Sprintf("d%d_%s", day, monthNumToCode[month]))
+			add(fmt.Sprintf("%s-%02d-%02d", m[3], month, day))
+		}
+	}
+	for _, m := range trTextDatePattern.FindAllStringSubmatch(folded, -1) {
+		day, err := strconv.Atoi(m[1])
+		if err != nil || day < 1 || day > 31 {
+			continue
+		}
+		if code, ok := matchTurkishMonthCode(m[2]); ok {
+			add(fmt.Sprintf("d%d_%s", day, code))
+		}
+	}
+
+	noIP := ipv4AddrPattern.ReplaceAllString(folded, " ")
+	for _, m := range groupedNumPattern.FindAllStringSubmatch(noIP, -1) {
+		stripped := strings.ReplaceAll(strings.ReplaceAll(m[1], ".", ""), ",", "")
+		if len(stripped) >= 4 {
+			add(stripped)
+		}
+	}
+	for _, m := range shortCodePattern.FindAllStringSubmatch(raw, -1) {
+		add(strings.ToLower(m[1] + m[2]))
+	}
+
+	if len(extra) == 0 {
+		return folded
+	}
+	return folded + "\n" + strings.Join(extra, " ")
+}
+
+const (
+	metaFTSEnrichmentVersion = "fts_enrichment_version"
+	currentFTSEnrichVersion  = "2"
+)
+
+func (s *Syncer) refreshFTSEnrichmentIfNeeded(ctx context.Context) error {
+	val, err := s.db.GetMeta(metaFTSEnrichmentVersion)
+	if err != nil {
+		return err
+	}
+	if val == currentFTSEnrichVersion {
+		return nil
+	}
+
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin fts refresh tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT c.id, c.note_path, c.raw_text, c.folded_text,
+		       n.title, n.permalink, n.tags_json
+		FROM chunks c
+		JOIN notes n ON n.path = c.note_path
+	`)
+	if err != nil {
+		return fmt.Errorf("query chunks for fts refresh: %w", err)
+	}
+	type chunkRow struct {
+		id         int64
+		notePath   string
+		rawText    string
+		oldFolded  string
+		newFolded  string
+		title      string
+		permalink  string
+		tagsJSON   string
+	}
+	var toUpdate []chunkRow
+	for rows.Next() {
+		var r chunkRow
+		if err := rows.Scan(&r.id, &r.notePath, &r.rawText, &r.oldFolded, &r.title, &r.permalink, &r.tagsJSON); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan chunk for fts refresh: %w", err)
+		}
+		r.newFolded = EnrichFoldedTokens(r.rawText)
+		if r.newFolded != r.oldFolded {
+			toUpdate = append(toUpdate, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate chunks for fts refresh: %w", err)
+	}
+	_ = rows.Close()
+
+	for _, r := range toUpdate {
+		var tags []string
+		_ = json.Unmarshal([]byte(r.tagsJSON), &tags)
+		ftsTitle := buildFTSTitle(r.title)
+		ftsPathTokens := buildFTSPathTokens(r.notePath, r.permalink)
+		ftsTags := buildFTSTags(tags)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO chunks_fts(chunks_fts, rowid, note_path, title, path_tokens, tags, raw_text, folded_text)
+			VALUES('delete', ?, ?, ?, ?, ?, ?, ?)
+		`, r.id, r.notePath, ftsTitle, ftsPathTokens, ftsTags, r.rawText, r.oldFolded); err != nil {
+			return fmt.Errorf("delete stale fts row %d: %w", r.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE chunks SET folded_text = ? WHERE id = ?`, r.newFolded, r.id); err != nil {
+			return fmt.Errorf("update chunk folded_text %d: %w", r.id, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO chunks_fts(rowid, note_path, title, path_tokens, tags, raw_text, folded_text)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
+		`, r.id, r.notePath, ftsTitle, ftsPathTokens, ftsTags, r.rawText, r.newFolded); err != nil {
+			return fmt.Errorf("insert refreshed fts row %d: %w", r.id, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO meta(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, metaFTSEnrichmentVersion, currentFTSEnrichVersion); err != nil {
+		return fmt.Errorf("set fts enrichment version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit fts refresh tx: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func appendFoldedIfDifferent(raw string) string {

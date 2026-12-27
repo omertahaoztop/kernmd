@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/omertahaoztop/kernmd/internal/index"
 	"github.com/omertahaoztop/kernmd/internal/vault"
@@ -15,9 +16,10 @@ import (
 const rrfK = 60.0
 
 type HybridSearcher struct {
-	db    *index.DB
-	store *vault.Store
-	vec   *VectorIndex
+	db       *index.DB
+	store    *vault.Store
+	vec      *VectorIndex
+	synonyms map[string][]string
 }
 
 func NewHybridSearcher(db *index.DB, store *vault.Store, vec *VectorIndex) *HybridSearcher {
@@ -26,6 +28,13 @@ func NewHybridSearcher(db *index.DB, store *vault.Store, vec *VectorIndex) *Hybr
 		store: store,
 		vec:   vec,
 	}
+}
+
+func (h *HybridSearcher) SetSynonyms(raw map[string][]string) {
+	if h == nil {
+		return
+	}
+	h.synonyms = BuildNormalizedSynonyms(raw)
 }
 
 func (h *HybridSearcher) Search(ctx context.Context, q Query, excludedPaths map[string]bool) ([]Hit, error) {
@@ -39,6 +48,9 @@ func (h *HybridSearcher) Search(ctx context.Context, q Query, excludedPaths map[
 		if err := h.db.CheckVaultRoot(h.store.Root()); err != nil {
 			return nil, err
 		}
+	}
+	if len(q.Synonyms) == 0 && len(h.synonyms) > 0 {
+		q.Synonyms = h.synonyms
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(q.Mode))
@@ -117,9 +129,10 @@ func (h *HybridSearcher) searchHybrid(ctx context.Context, q Query, excludedPath
 		}
 	}
 
+	now := time.Now()
 	fused := make([]ftsCandidate, 0, len(byPath))
 	for p, cand := range byPath {
-		cand.hit.Score = scores[p]
+		cand.hit.Score = scores[p] * confidenceDecayMultiplier(cand.hit.Kind, cand.hit.Confidence, cand.hit.UpdatedAt, now)
 		fused = append(fused, cand)
 	}
 	slices.SortFunc(fused, compareCandidates)
@@ -166,10 +179,15 @@ func (h *HybridSearcher) searchSemantic(ctx context.Context, q Query, excludedPa
 		return nil, nil
 	}
 
+	now := time.Now()
 	candidates := make([]ftsCandidate, 0, len(vecList))
 	for _, vh := range vecList {
 		cand := eligible[vh.Path]
-		cand.hit.Score = vh.Score
+		score := vh.Score
+		if !q.SkipDecay {
+			score *= confidenceDecayMultiplier(cand.hit.Kind, cand.hit.Confidence, cand.hit.UpdatedAt, now)
+		}
+		cand.hit.Score = score
 		cand.chunkText = vh.ChunkText
 		cand.startLine = vh.StartLine
 		cand.hasRawText = vh.ChunkText != ""
@@ -192,7 +210,7 @@ func loadEligibleNotes(
 		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
 	}
 	querySQL := `
-		SELECT n.path, n.title, n.description, n.kind, n.status, n.permalink, n.tags_json, n.updated_at
+		SELECT n.path, n.title, n.description, n.kind, n.status, n.confidence, n.permalink, n.tags_json, n.updated_at
 		FROM notes n
 		` + whereSQL
 
@@ -204,9 +222,9 @@ func loadEligibleNotes(
 
 	out := make(map[string]ftsCandidate)
 	for rows.Next() {
-		var p, title, description, kind, status, permalink, tagsJSON string
+		var p, title, description, kind, status, confidence, permalink, tagsJSON string
 		var updatedAt int64
-		if err := rows.Scan(&p, &title, &description, &kind, &status, &permalink, &tagsJSON, &updatedAt); err != nil {
+		if err := rows.Scan(&p, &title, &description, &kind, &status, &confidence, &permalink, &tagsJSON, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scan eligible note: %w", err)
 		}
 		if !q.IncludeSuperseded && excludedPaths[p] {
@@ -222,6 +240,7 @@ func loadEligibleNotes(
 				Description: description,
 				Kind:        kind,
 				Status:      status,
+				Confidence:  confidence,
 				Permalink:   permalink,
 				UpdatedAt:   updatedAt,
 			},

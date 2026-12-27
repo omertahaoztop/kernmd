@@ -24,21 +24,23 @@ const (
 )
 
 type Query struct {
-	Text              string   `json:"text"`
-	Mode              string   `json:"mode"`
-	PathPrefix        string   `json:"path_prefix"`
-	Kind              string   `json:"kind"`
-	Status            string   `json:"status"`
-	Project           string   `json:"project"`
-	Audience          string   `json:"audience"`
-	Since             string   `json:"since"`
-	Tags              []string `json:"tags"`
-	IncludeSuperseded bool     `json:"include_superseded"`
-	IncludeUntrusted  bool     `json:"include_untrusted"`
-	Compact           bool     `json:"compact"`
-	Lines             int      `json:"lines"`
-	Page              int      `json:"page"`
-	PageSize          int      `json:"page_size"`
+	Text              string              `json:"text"`
+	Mode              string              `json:"mode"`
+	PathPrefix        string              `json:"path_prefix"`
+	Kind              string              `json:"kind"`
+	Status            string              `json:"status"`
+	Project           string              `json:"project"`
+	Audience          string              `json:"audience"`
+	Since             string              `json:"since"`
+	Tags              []string            `json:"tags"`
+	Synonyms          map[string][]string `json:"-"`
+	SkipDecay         bool                `json:"-"`
+	IncludeSuperseded bool                `json:"include_superseded"`
+	IncludeUntrusted  bool                `json:"include_untrusted"`
+	Compact           bool                `json:"compact"`
+	Lines             int                 `json:"lines"`
+	Page              int                 `json:"page"`
+	PageSize          int                 `json:"page_size"`
 }
 
 type Hit struct {
@@ -47,6 +49,7 @@ type Hit struct {
 	Description string      `json:"description,omitempty"`
 	Kind        string      `json:"kind,omitempty"`
 	Status      string      `json:"status,omitempty"`
+	Confidence  string      `json:"confidence,omitempty"`
 	Permalink   string      `json:"permalink,omitempty"`
 	Snippet     string      `json:"snippet,omitempty"`
 	Score       float64     `json:"score"`
@@ -155,6 +158,34 @@ func SearchFTS(ctx context.Context, db *index.DB, store *vault.Store, q Query, e
 
 const strictMatchBoost = 5.0
 
+func confidenceDecayMultiplier(kind, confidence string, updatedAt int64, now time.Time) float64 {
+	normKind := strings.ToLower(strings.TrimSpace(kind))
+	normConf := strings.ToLower(strings.TrimSpace(confidence))
+	base := 1.0
+	floor := 1.0
+	switch {
+	case normConf == "low":
+		base = 0.65
+		floor = 0.45
+	case normConf == "medium" || (normKind == "inferred" && normConf != "high"):
+		base = 0.85
+		floor = 0.60
+	default:
+		return 1.0
+	}
+	if updatedAt <= 0 {
+		return base
+	}
+	ageDays := now.Sub(time.Unix(updatedAt, 0)).Hours() / 24.0
+	if ageDays <= 30 {
+		return base
+	}
+	if ageDays >= 180 {
+		return floor
+	}
+	return base - (base-floor)*((ageDays-30.0)/150.0)
+}
+
 func searchChunksFTS(
 	ctx context.Context,
 	db *index.DB,
@@ -164,7 +195,7 @@ func searchChunksFTS(
 	whereArgs []any,
 	excludedPaths map[string]bool,
 ) ([]ftsCandidate, error) {
-	ftsExpr := BuildFTSQuery(text)
+	ftsExpr := BuildFTSQueryWithSynonyms(text, q.Synonyms)
 	if ftsExpr == "" {
 		return nil, nil
 	}
@@ -173,14 +204,16 @@ func searchChunksFTS(
 	byPath := make(map[string]ftsCandidate)
 	order := make([]string, 0)
 	strictPaths := make(map[string]bool)
+	now := time.Now()
 
 	err := collectFTSMatches(ctx, db, q, ftsExpr, whereClauses, whereArgs, excludedPaths,
-		func(path, title, rawText string, rank float64) (float64, bool) {
+		func(path, title, rawText, kind, confidence string, updatedAt int64, rank float64) (float64, bool) {
 			strictPaths[path] = true
 			score := -rank + strictMatchBoost
 			if exactTokenBoost(title, rawText, tokens) {
 				score += 0.5
 			}
+			score *= confidenceDecayMultiplier(kind, confidence, updatedAt, now)
 			return score, true
 		},
 		byPath, &order,
@@ -200,14 +233,14 @@ func searchChunksFTS(
 	needed := max(page*pageSize, 10)
 
 	if len(tokens) >= 2 && len(byPath) < needed {
-		relaxedExpr, meaningful := BuildRelaxedFTSQuery(text)
+		relaxedExpr, meaningful := BuildRelaxedFTSQueryWithSynonyms(text, q.Synonyms)
 		if relaxedExpr != "" {
 			err = collectFTSMatches(ctx, db, q, relaxedExpr, whereClauses, whereArgs, excludedPaths,
-				func(path, title, rawText string, rank float64) (float64, bool) {
+				func(path, title, rawText, kind, confidence string, updatedAt int64, rank float64) (float64, bool) {
 					if strictPaths[path] {
 						return 0, false
 					}
-					score := -rank + meaningfulCoverageBonus(title, path, rawText, meaningful)
+					score := (-rank + meaningfulCoverageBonus(title, path, rawText, meaningful)) * confidenceDecayMultiplier(kind, confidence, updatedAt, now)
 					return score, true
 				},
 				byPath, &order,
@@ -234,7 +267,7 @@ func collectFTSMatches(
 	whereClauses []string,
 	whereArgs []any,
 	excludedPaths map[string]bool,
-	scoreFn func(path, title, rawText string, rank float64) (float64, bool),
+	scoreFn func(path, title, rawText, kind, confidence string, updatedAt int64, rank float64) (float64, bool),
 	byPath map[string]ftsCandidate,
 	order *[]string,
 ) error {
@@ -243,7 +276,7 @@ func collectFTSMatches(
 
 	querySQL := `
 		SELECT
-			n.path, n.title, n.description, n.kind, n.status, n.permalink, n.tags_json, n.updated_at,
+			n.path, n.title, n.description, n.kind, n.status, n.confidence, n.permalink, n.tags_json, n.updated_at,
 			c.raw_text, c.start_line,
 			bm25(chunks_fts, 0.0, 5.0, 3.0, 2.5, 1.5, 1.0) AS rank
 		FROM chunks_fts
@@ -260,11 +293,11 @@ func collectFTSMatches(
 	defer rows.Close()
 
 	for rows.Next() {
-		var path, title, description, kind, status, permalink, tagsJSON, rawText string
+		var path, title, description, kind, status, confidence, permalink, tagsJSON, rawText string
 		var updatedAt int64
 		var startLine int
 		var rank float64
-		if err := rows.Scan(&path, &title, &description, &kind, &status, &permalink, &tagsJSON, &updatedAt, &rawText, &startLine, &rank); err != nil {
+		if err := rows.Scan(&path, &title, &description, &kind, &status, &confidence, &permalink, &tagsJSON, &updatedAt, &rawText, &startLine, &rank); err != nil {
 			return fmt.Errorf("scan fts hit: %w", err)
 		}
 		if !q.IncludeSuperseded && excludedPaths[path] {
@@ -274,7 +307,7 @@ func collectFTSMatches(
 			continue
 		}
 
-		score, keep := scoreFn(path, title, rawText, rank)
+		score, keep := scoreFn(path, title, rawText, kind, confidence, updatedAt, rank)
 		if !keep {
 			continue
 		}
@@ -291,6 +324,7 @@ func collectFTSMatches(
 					Description: description,
 					Kind:        kind,
 					Status:      status,
+					Confidence:  confidence,
 					Permalink:   permalink,
 					Score:       score,
 					UpdatedAt:   updatedAt,

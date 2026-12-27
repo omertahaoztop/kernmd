@@ -128,10 +128,6 @@ func (s *Service) List(ctx context.Context, filter Filter, audience string, now 
 	if !filter.IncludeDone && reqStatus != StatusDone {
 		clauses = append(clauses, `LOWER(n.status) != 'done'`)
 	}
-	if proj := strings.TrimSpace(filter.Project); proj != "" {
-		clauses = append(clauses, `LOWER(n.project) = LOWER(?)`)
-		args = append(args, proj)
-	}
 	if prio := strings.TrimSpace(filter.Priority); prio != "" {
 		clauses = append(clauses, `LOWER(n.priority) = LOWER(?)`)
 		args = append(args, prio)
@@ -151,6 +147,7 @@ func (s *Service) List(ctx context.Context, filter Filter, audience string, now 
 	}
 	defer rows.Close()
 
+	wantProject := index.FoldText(strings.TrimSpace(filter.Project))
 	wantTag := strings.TrimSpace(filter.Tag)
 	wantQuery := index.FoldText(strings.TrimSpace(filter.Query))
 
@@ -163,6 +160,9 @@ func (s *Service) List(ctx context.Context, filter Filter, audience string, now 
 			&t.Project, &t.DueAt, &t.Visibility, &tagsJSON, &description, &t.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan task row: %w", err)
+		}
+		if wantProject != "" && index.FoldText(t.Project) != wantProject {
+			continue
 		}
 		if t.Title == "" {
 			t.Title = stemTitle(t.Path)

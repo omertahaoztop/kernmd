@@ -42,13 +42,15 @@ type Config struct {
 	StateDir      string          `yaml:"state_dir"`
 	ListenAddr    string          `yaml:"listen_addr"`
 	LocalMode     bool            `yaml:"local_mode"`
-	ReadToken     string          `yaml:"read_token"`
-	WriteToken    string          `yaml:"write_token"`
-	Embedding     EmbeddingConfig `yaml:"embedding"`
-	SensitiveDirs []string        `yaml:"sensitive_dirs"`
-	WikiSchema    bool            `yaml:"wiki_schema"`
-	StaleDays     int             `yaml:"stale_days"`
-	GitAutoSync   time.Duration   `yaml:"git_auto_sync"`
+	ReadToken     string              `yaml:"read_token"`
+	WriteToken    string              `yaml:"write_token"`
+	IngestToken   string              `yaml:"ingest_token"`
+	Embedding     EmbeddingConfig     `yaml:"embedding"`
+	SensitiveDirs []string            `yaml:"sensitive_dirs"`
+	Synonyms      map[string][]string `yaml:"synonyms,omitempty"`
+	WikiSchema    bool                `yaml:"wiki_schema"`
+	StaleDays     int                 `yaml:"stale_days"`
+	GitAutoSync   time.Duration       `yaml:"git_auto_sync"`
 }
 
 type DiscoveredVault struct {
@@ -92,8 +94,9 @@ type Overrides struct {
 	StateDir   string
 	ListenAddr string
 	LocalMode  bool
-	ReadToken  string
-	WriteToken string
+	ReadToken   string
+	WriteToken  string
+	IngestToken string
 }
 
 type envTracking struct {
@@ -334,6 +337,9 @@ func applyEnv(cfg *Config) (envTracking, error) {
 	if v, ok := os.LookupEnv("KERNMD_WRITE_TOKEN"); ok {
 		cfg.WriteToken = v
 	}
+	if v, ok := os.LookupEnv("KERNMD_INGEST_TOKEN"); ok {
+		cfg.IngestToken = v
+	}
 	if v, ok := os.LookupEnv("KERNMD_EMBED_PROVIDER"); ok {
 		cfg.Embedding.Provider = v
 		tracked.embedProviderSet = true
@@ -435,6 +441,9 @@ func applyOverrides(cfg *Config, o Overrides) {
 	}
 	if o.WriteToken != "" {
 		cfg.WriteToken = o.WriteToken
+	}
+	if o.IngestToken != "" {
+		cfg.IngestToken = o.IngestToken
 	}
 }
 

@@ -120,6 +120,41 @@ func (s *server) handlePostInbox(w http.ResponseWriter, r *http.Request) {
 			tags = parseTagParams(r.MultipartForm.Value["tags"], r.MultipartForm.Value["tag"])
 		}
 		item, err = s.inbox.UploadAsset(r.Context(), header.Filename, data, notes, tags)
+	} else if strings.EqualFold(mediaType, "text/plain") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxNoteBodyBytes)
+		rawBody, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "inbox payload exceeds limit")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed to read plain text body")
+			return
+		}
+		text := strings.TrimPrefix(string(rawBody), "\uFEFF")
+		if strings.TrimSpace(text) == "" {
+			writeError(w, http.StatusBadRequest, "empty text/plain body")
+			return
+		}
+		qVals := r.URL.Query()
+		tags := parseTagParams(qVals["tags"], qVals["tag"])
+		if strings.EqualFold(strings.TrimSpace(qVals.Get("mode")), "clip") {
+			clipMode = true
+			item, err = s.inbox.ClipURL(r.Context(), inbox.ClipURLRequest{
+				URL:  strings.TrimSpace(text),
+				Tags: tags,
+			})
+		} else {
+			title, content, inlineTags := parsePlainTextInbox(text, qVals.Get("title"))
+			tags = append(tags, inlineTags...)
+			item, err = s.inbox.AddNote(r.Context(), inbox.AddNoteRequest{
+				Title:      title,
+				Content:    content,
+				Visibility: "internal",
+				Tags:       tags,
+			})
+		}
 	} else {
 		r.Body = http.MaxBytesReader(w, r.Body, maxNoteBodyBytes)
 		var req struct {
@@ -146,13 +181,18 @@ func (s *server) handlePostInbox(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		vis := req.Visibility
+		if authFromContext(r).scope == "ingest" {
+			vis = "internal"
+		}
+
 		switch mode {
 		case "note":
 			item, err = s.inbox.AddNote(r.Context(), inbox.AddNoteRequest{
 				Title:      req.Title,
 				Content:    req.Content,
 				SourceURL:  req.SourceURL,
-				Visibility: req.Visibility,
+				Visibility: vis,
 				Tags:       req.Tags,
 			})
 		case "clip":
@@ -402,6 +442,43 @@ func (s *server) handleRestoreCheckpoint(w http.ResponseWriter, r *http.Request)
 		"id":       id,
 		"restored": true,
 	})
+}
+
+func parsePlainTextInbox(raw, explicitTitle string) (title, content string, tags []string) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	start := 0
+	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	if start < len(lines) {
+		fields := strings.Fields(lines[start])
+		allTags := len(fields) > 0
+		var parsed []string
+		for _, f := range fields {
+			if len(f) < 2 || !strings.HasPrefix(f, "#") || strings.HasPrefix(f, "##") {
+				allTags = false
+				break
+			}
+			parsed = append(parsed, strings.TrimPrefix(f, "#"))
+		}
+		if allTags {
+			tags = parsed
+			start++
+			for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+				start++
+			}
+		}
+	}
+	content = strings.TrimSpace(strings.Join(lines[start:], "\n"))
+	title = strings.TrimSpace(explicitTitle)
+	if title == "" && start < len(lines) {
+		first := strings.TrimSpace(strings.TrimLeft(lines[start], "#"))
+		if runes := []rune(first); len(runes) > 80 {
+			first = string(runes[:80])
+		}
+		title = first
+	}
+	return title, content, tags
 }
 
 func writeInboxError(w http.ResponseWriter, err error, clipMode bool) {

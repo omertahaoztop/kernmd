@@ -954,6 +954,85 @@ func (v *VectorIndex) Search(ctx context.Context, queryVec []float32, limit int)
 	return out
 }
 
+type SimilarPair struct {
+	PathA string  `json:"path_a"`
+	PathB string  `json:"path_b"`
+	Score float64 `json:"score"`
+}
+
+const maxSimilarEntries = 8000
+
+// SimilarPairs returns distinct note pairs whose maximum chunk cosine similarity
+// meets threshold, sorted descending by score. Returns nil when vectors are not loaded.
+func (v *VectorIndex) SimilarPairs(ctx context.Context, threshold float64, maxPairs int) []SimilarPair {
+	if v == nil || ctx.Err() != nil {
+		return nil
+	}
+	v.mu.RLock()
+	if !v.loaded || v.dims == 0 || len(v.entries) < 2 || len(v.entries) > maxSimilarEntries {
+		v.mu.RUnlock()
+		return nil
+	}
+	dims := v.dims
+	entries := make([]vecEntry, len(v.entries))
+	copy(entries, v.entries)
+	vecs := make([]float32, len(v.vectors))
+	copy(vecs, v.vectors)
+	v.mu.RUnlock()
+
+	best := make(map[[2]string]float64)
+	for i := 0; i < len(entries); i++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		ei := entries[i]
+		vi := vecs[ei.offset : ei.offset+dims]
+		for j := i + 1; j < len(entries); j++ {
+			ej := entries[j]
+			if ei.notePath == ej.notePath {
+				continue
+			}
+			score := dotProduct(vi, vecs[ej.offset:ej.offset+dims])
+			if score < threshold {
+				continue
+			}
+			a, b := ei.notePath, ej.notePath
+			if a > b {
+				a, b = b, a
+			}
+			key := [2]string{a, b}
+			if prev, ok := best[key]; !ok || score > prev {
+				best[key] = score
+			}
+		}
+	}
+
+	if len(best) == 0 {
+		return nil
+	}
+	out := make([]SimilarPair, 0, len(best))
+	for key, score := range best {
+		out = append(out, SimilarPair{
+			PathA: key[0],
+			PathB: key[1],
+			Score: score,
+		})
+	}
+	slices.SortFunc(out, func(a, b SimilarPair) int {
+		if c := cmp.Compare(b.Score, a.Score); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.PathA, b.PathA); c != 0 {
+			return c
+		}
+		return strings.Compare(a.PathB, b.PathB)
+	})
+	if maxPairs > 0 && len(out) > maxPairs {
+		out = out[:maxPairs]
+	}
+	return out
+}
+
 func (v *VectorIndex) embedQuery(ctx context.Context, text string) ([]float32, error) {
 	if v == nil || v.embedder == nil {
 		return nil, errors.New("no embedder configured")

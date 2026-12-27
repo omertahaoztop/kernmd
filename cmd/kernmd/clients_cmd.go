@@ -438,6 +438,186 @@ func runReceipts(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+func runLink(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("link", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		vaultPath    string
+		stateDir     string
+		project      string
+		homeDir      string
+		registryPath string
+		jsonOut      bool
+	)
+	fs.StringVar(&vaultPath, "vault", "", "Vault directory path")
+	fs.StringVar(&stateDir, "state-dir", "", "State directory path")
+	fs.StringVar(&project, "project", "", "Project name in vault frontmatter (defaults to repo directory name)")
+	fs.StringVar(&homeDir, "home", "", "Home directory for default registry lookup")
+	fs.StringVar(&registryPath, "registry", "", "Path to external vault registry JSON")
+	fs.BoolVar(&jsonOut, "json", false, "Output JSON")
+
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	repoPath := ""
+	if len(pos) > 0 {
+		repoPath = pos[0]
+	} else if wd, wdErr := os.Getwd(); wdErr == nil {
+		repoPath = wd
+	}
+	if strings.TrimSpace(repoPath) == "" {
+		return errors.New("repo path is required")
+	}
+
+	resolvedHome, err := resolveClientHome(homeDir)
+	if err != nil {
+		return err
+	}
+	resolvedReg := resolveRegistry(resolvedHome, registryPath)
+
+	cfg, err := config.Load("", config.Overrides{VaultPath: vaultPath, StateDir: stateDir})
+	if err != nil {
+		return err
+	}
+	vp := strings.TrimSpace(vaultPath)
+	if vp == "" {
+		vp = strings.TrimSpace(cfg.VaultPath)
+	}
+	sd := strings.TrimSpace(stateDir)
+	if sd == "" {
+		sd = strings.TrimSpace(cfg.StateDir)
+	}
+	if vp == "" {
+		if vaults, vErr := config.DiscoverVaults(); vErr == nil && len(vaults) == 1 {
+			vp = vaults[0].VaultPath
+			if sd == "" {
+				sd = vaults[0].StateDir
+			}
+		}
+	}
+	if vp == "" {
+		return errors.New("vault path is required (pass --vault or initialize a single default vault)")
+	}
+	if sd == "" {
+		if strings.TrimSpace(homeDir) != "" {
+			sd = defaultStateDirUnderHome(resolvedHome, vp)
+		} else {
+			sd, err = config.DefaultStateDir(vp)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	link, err := hooks.LinkProject(resolvedReg, repoPath, vp, sd, project)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writePrettyJSON(stdout, link)
+	}
+	_, _ = fmt.Fprintf(stdout, "linked %s -> project=%s vault=%s\n", link.RepoPath, link.Project, link.VaultPath)
+	return nil
+}
+
+func runUnlink(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("unlink", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		homeDir      string
+		registryPath string
+		jsonOut      bool
+	)
+	fs.StringVar(&homeDir, "home", "", "Home directory for default registry lookup")
+	fs.StringVar(&registryPath, "registry", "", "Path to external vault registry JSON")
+	fs.BoolVar(&jsonOut, "json", false, "Output JSON")
+
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	repoPath := ""
+	if len(pos) > 0 {
+		repoPath = pos[0]
+	} else if wd, wdErr := os.Getwd(); wdErr == nil {
+		repoPath = wd
+	}
+	if strings.TrimSpace(repoPath) == "" {
+		return errors.New("repo path is required")
+	}
+
+	resolvedHome, err := resolveClientHome(homeDir)
+	if err != nil {
+		return err
+	}
+	resolvedReg := resolveRegistry(resolvedHome, registryPath)
+
+	removed, err := hooks.UnlinkProject(resolvedReg, repoPath)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return writePrettyJSON(stdout, map[string]any{
+			"repo_path": repoPath,
+			"unlinked":  removed,
+		})
+	}
+	if removed {
+		_, _ = fmt.Fprintf(stdout, "unlinked %s\n", repoPath)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "no link found for %s\n", repoPath)
+	}
+	return nil
+}
+
+func runLinks(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("links", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		homeDir      string
+		registryPath string
+		jsonOut      bool
+	)
+	fs.StringVar(&homeDir, "home", "", "Home directory for default registry lookup")
+	fs.StringVar(&registryPath, "registry", "", "Path to external vault registry JSON")
+	fs.BoolVar(&jsonOut, "json", false, "Output JSON")
+
+	if _, err := parseFlagsInterspersed(fs, args); err != nil {
+		return err
+	}
+	resolvedHome, err := resolveClientHome(homeDir)
+	if err != nil {
+		return err
+	}
+	resolvedReg := resolveRegistry(resolvedHome, registryPath)
+
+	links, err := hooks.ListProjectLinks(resolvedReg)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		if links == nil {
+			links = []hooks.ProjectLink{}
+		}
+		return writePrettyJSON(stdout, struct {
+			Links []hooks.ProjectLink `json:"links"`
+			Count int                 `json:"count"`
+		}{
+			Links: links,
+			Count: len(links),
+		})
+	}
+	if len(links) == 0 {
+		_, _ = fmt.Fprintln(stdout, "No project links.")
+		return nil
+	}
+	for _, l := range links {
+		_, _ = fmt.Fprintf(stdout, "%s\t%s\t%s\n", l.Project, l.RepoPath, l.VaultPath)
+	}
+	return nil
+}
+
 func resolveClientHome(homeDir string) (string, error) {
 	if strings.TrimSpace(homeDir) != "" {
 		return filepath.Abs(homeDir)

@@ -6,3 +6,6 @@ embedding:
   provider: none
 # wiki_schema: false
 # stale_days: 90
+# synonyms:
+#   fw: [firewall]
+#   pve: [proxmox]

@@ -121,6 +121,8 @@ export interface Dictionary {
   tabReviewDue: string;
   tabStale: string;
   tabSupersedes: string;
+  tabDuplicates: string;
+  tabContradictions: string;
   tabOrphans: string;
   tabSchema: string;
   tabUntriagedRaw: string;
@@ -129,6 +131,8 @@ export interface Dictionary {
   lineLabel: string;
   openInEditor: string;
   triageOpenInbox: string;
+  exportBundle: string;
+  relatedNoteLabel: string;
 
   tasksTitle: string;
   tasksBoardView: string;
@@ -319,6 +323,8 @@ const en: Dictionary = {
   tabReviewDue: 'Review due',
   tabStale: 'Git-stale',
   tabSupersedes: 'Supersedes',
+  tabDuplicates: 'Duplicates',
+  tabContradictions: 'Contradictions',
   tabOrphans: 'Orphans',
   tabSchema: 'Schema',
   tabUntriagedRaw: 'Untriaged raw',
@@ -327,6 +333,8 @@ const en: Dictionary = {
   lineLabel: 'Line {n}',
   openInEditor: 'Open',
   triageOpenInbox: 'Open inbox',
+  exportBundle: 'Export AI bundle',
+  relatedNoteLabel: 'Related: {path}',
 
   tasksTitle: 'Tasks',
   tasksBoardView: 'Board',
@@ -517,6 +525,8 @@ const tr: Dictionary = {
   tabReviewDue: 'Gözden geçirme',
   tabStale: 'Bayat sayfalar',
   tabSupersedes: 'Yerine geçme',
+  tabDuplicates: 'Mükerrer notlar',
+  tabContradictions: 'Çelişkiler',
   tabOrphans: 'Yetim sayfalar',
   tabSchema: 'Şema',
   tabUntriagedRaw: 'İşlenmemiş ham',
@@ -525,6 +535,8 @@ const tr: Dictionary = {
   lineLabel: 'Satır {n}',
   openInEditor: 'Aç',
   triageOpenInbox: 'Gelen kutusunu aç',
+  exportBundle: 'AI özeti indir',
+  relatedNoteLabel: 'İlgili: {path}',
 
   tasksTitle: 'Görevler',
   tasksBoardView: 'Pano',

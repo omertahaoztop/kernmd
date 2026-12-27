@@ -427,6 +427,60 @@ func (s *server) handleGraphExport(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(buf.Bytes())
 }
 
+func (s *server) handleExportBundle(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil || s.db == nil {
+		writeError(w, http.StatusInternalServerError, "bundle export requires vault store and index db")
+		return
+	}
+	qVals := r.URL.Query()
+	maxBytes := doctor.DefaultBundleMaxBytes
+	if v, err := parseOptionalInt(qVals.Get("max_bytes")); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid max_bytes parameter")
+		return
+	} else if v > 0 {
+		maxBytes = v
+	}
+	includeTasks := true
+	if raw := strings.TrimSpace(qVals.Get("include_tasks")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid include_tasks parameter")
+			return
+		}
+		includeTasks = b
+	}
+
+	res, err := doctor.BuildBundle(r.Context(), s.store, s.db, s.graph, doctor.BundleOptions{
+		Project:      qVals.Get("project"),
+		PathPrefix:   qVals.Get("path_prefix"),
+		MaxBytes:     maxBytes,
+		IncludeTasks: includeTasks,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if authFromContext(r).scope != mcpserver.ScopeReadWrite {
+		filtered := make([]doctor.BundleSkip, 0, len(res.Skipped))
+		for _, sk := range res.Skipped {
+			if sk.Reason == "visibility_private" || sk.Reason == "contains_secret" {
+				continue
+			}
+			filtered = append(filtered, sk)
+		}
+		res.Skipped = filtered
+	}
+
+	if strings.EqualFold(strings.TrimSpace(qVals.Get("format")), "json") {
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="kernmd-bundle.md"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(res.Markdown))
+}
+
 func (s *server) handleTriage(w http.ResponseWriter, r *http.Request) {
 	qVals := r.URL.Query()
 	opts := s.doctorOpts
@@ -521,13 +575,13 @@ func (s *server) redactPrivateFromReport(ctx context.Context, report doctor.Repo
 
 	filteredErrors := make([]doctor.Issue, 0, len(report.Errors))
 	for _, iss := range report.Errors {
-		if !isPrivate(iss.Path) {
+		if !isPrivate(iss.Path) && !isPrivate(iss.RelatedPath) {
 			filteredErrors = append(filteredErrors, iss)
 		}
 	}
 	filteredWarnings := make([]doctor.Issue, 0, len(report.Warnings))
 	for _, iss := range report.Warnings {
-		if !isPrivate(iss.Path) {
+		if !isPrivate(iss.Path) && !isPrivate(iss.RelatedPath) {
 			filteredWarnings = append(filteredWarnings, iss)
 		}
 	}
