@@ -620,8 +620,6 @@ export function NoteEditor({
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: 'strict',
-        htmlLabels: false,
-        flowchart: { htmlLabels: false },
         theme: theme === 'dark' ? 'dark' : 'neutral',
       });
 
